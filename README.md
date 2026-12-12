@@ -89,7 +89,7 @@ dsh plugin --profile desktop add @mileskent/dsh-compact-tool
 | 项目 | 内容 |
 |---|---|
 | 实测的 DSH 版本 | `0.2.2-rc.3`（插件挂载、保存链路与新会话生效） |
-| 目标范围（`dsh.compatibility.runtime`） | `>=0.2.0-rc.2 <0.3.0-0` |
+| 目标范围（`dsh.compatibility.runtime`） | `>=0.2.0-rc.2 <0.3.0-0 \|\| 0.3.0-alpha.1`（alpha.1 已对齐 Cordis 声明，未实机验证） |
 | peer 依赖 | `@deepseek-ai/cordis ^4.0.1`、`react ^18.2.0` |
 | 宿主服务 | `llm`、`configEditor` |
 | 客户端 | 运行时使用 `remote`、`slots`、`locale` 三个服务；`dsh.client.inject` 声明 `@deepseek-ai/` 下的 `dsh-api-session-controller`、`dsh-api-remotes`、`dsh-client-locale`、`dsh-client-ui-slots`、`dsh-client-ui-layout`、`dsh-client-ui-settings`、`dsh-client-ui-model-selection` |

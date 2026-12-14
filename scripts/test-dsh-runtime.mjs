@@ -11,7 +11,7 @@ assert.ok(process.env.DSH_INSTALL_DIR,'Set DSH_INSTALL_DIR to the installed @dee
 const hostBase=join(process.env.DSH_INSTALL_DIR,'package.json');
 const host=createRequire(hostBase);
 const runtime=host('./package.json').version;
-assert.equal(runtime,'0.3.0-rc.1');
+assert.ok(['0.3.0-rc.1','0.3.0-rc.2'].includes(runtime),runtime);
 const pkg=JSON.parse(readFileSync('package.json','utf8'));
 const loadServer=id=>import(pathToFileURL(host.resolve(id)).href);
 const entryURL=pathToFileURL(join(process.cwd(),'lib/index.js')).href;

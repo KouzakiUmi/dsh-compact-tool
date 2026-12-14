@@ -1,6 +1,6 @@
 {
   "name": "@mileskent/dsh-compact-tool",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "repository": { "type": "git", "url": "git+https://github.com/KouzakiUmi/dsh-compact-tool.git" },
   "homepage": "https://github.com/KouzakiUmi/dsh-compact-tool#readme",
   "bugs": { "url": "https://github.com/KouzakiUmi/dsh-compact-tool/issues" },
@@ -24,9 +24,10 @@
   ],
   "dsh": {
     "compatibility": {
-      "runtime": ">=0.2.0-rc.2 <0.3.0-0 || 0.3.0-alpha.1 || 0.3.0-rc.1",
+      "runtime": ">=0.2.0-rc.2 <0.3.0-0 || 0.3.0-alpha.1 || 0.3.0-rc.1 || 0.3.0-rc.2",
       "verified": [
-        "0.2.2-rc.3"
+        "0.2.2-rc.3",
+        "0.3.0-rc.2"
       ]
     },
     "bundle": {

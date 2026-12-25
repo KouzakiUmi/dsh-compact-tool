@@ -1,6 +1,6 @@
 {
   "name": "@mileskent/dsh-compact-tool",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "repository": { "type": "git", "url": "git+https://github.com/KouzakiUmi/dsh-compact-tool.git" },
   "homepage": "https://github.com/KouzakiUmi/dsh-compact-tool#readme",
   "bugs": { "url": "https://github.com/KouzakiUmi/dsh-compact-tool/issues" },
@@ -22,12 +22,16 @@
     "cordis.patch.yml",
     "README.md"
   ],
+  "engines": {
+    "dsh": ">=0.2.0-rc.2"
+  },
   "dsh": {
     "compatibility": {
-      "runtime": ">=0.2.0-rc.2 <0.3.0-0 || 0.3.0-alpha.1 || 0.3.0-rc.1 || 0.3.0-rc.2",
+      "runtime": ">=0.2.0-rc.2",
       "verified": [
         "0.2.2-rc.3",
-        "0.3.0-rc.2"
+        "0.3.0-rc.2",
+        "0.4.0-alpha.1"
       ]
     },
     "bundle": {
@@ -60,7 +64,7 @@
   ],
   "license": "MIT",
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.0.1 || 4.2.0-alpha.4",
+    "@deepseek-ai/cordis": "^4.0.1 || >=4.2.0-0 <5 || >=4.2.2-0 <5",
     "react": "^18.2.0 || 19.3.1"
   },
   "devDependencies": {

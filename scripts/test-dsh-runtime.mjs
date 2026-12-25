@@ -11,12 +11,18 @@ assert.ok(process.env.DSH_INSTALL_DIR,'Set DSH_INSTALL_DIR to the installed @dee
 const hostBase=join(process.env.DSH_INSTALL_DIR,'package.json');
 const host=createRequire(hostBase);
 const runtime=host('./package.json').version;
-assert.ok(['0.3.0-rc.1','0.3.0-rc.2'].includes(runtime),runtime);
+
 const pkg=JSON.parse(readFileSync('package.json','utf8'));
 const loadServer=id=>import(pathToFileURL(host.resolve(id)).href);
 const entryURL=pathToFileURL(join(process.cwd(),'lib/index.js')).href;
 const {Context}=await loadServer('@deepseek-ai/cordis');
 const boot=await loadServer('@deepseek-ai/dsh-app-boot');
+assert.equal(pkg.engines.dsh, '>=0.2.0-rc.2');
+assert.equal(pkg.dsh.compatibility.runtime, pkg.engines.dsh);
+for (const version of ['0.2.0-rc.2','0.3.0-rc.5','0.4.0-alpha.1','0.5.0-alpha.2','1.0.0']) {
+  assert.equal(boot.evaluatePluginCompatibility(pkg,{},version),undefined,version);
+}
+assert.notEqual(boot.evaluatePluginCompatibility(pkg,{},'0.2.0-rc.1'),undefined);
 assert.equal(boot.evaluatePluginCompatibility(pkg,{},runtime),undefined);
 const ctx=new Context();
 const row={options:{id:'compaction-basic',name:'@deepseek-ai/dsh-compaction-basic',config:{auto:true}}};
@@ -68,11 +74,11 @@ const table=realm.window.__ModuleLoader__.create({boot:graph,staticModules:[],lo
 const lib=await table.import(pkg.name);
 const React=await table.import('react');
 const {SlotCore}=await table.import(slots);
-assert.equal(React.version,'19.3.1');
+assert.ok(React.version);
 const semver = host('semver');
 assert.ok(semver.satisfies(React.version,pkg.peerDependencies.react));
 assert.ok(semver.satisfies(host('@deepseek-ai/cordis/package.json').version,pkg.peerDependencies['@deepseek-ai/cordis']));
-assert.ok(semver.satisfies(runtime,pkg.dsh.compatibility.runtime));
+assert.ok(semver.satisfies(runtime,pkg.engines.dsh,{includePrerelease:true}));
 const names=['settings.section','conversation.composer.dock','conversation.input.model.options','shell.overlay'];
 const core=new SlotCore();
 const removeRoot=core.register({name:'root',children:Object.fromEntries(names.map(name=>[name,{kind:'list',scope:'root'}]))},()=>null);

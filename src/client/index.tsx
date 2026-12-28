@@ -65,12 +65,15 @@ export function apply(ctx: Context): void {
 
   // Dock entry REPLACES the built-in ContextMeter (it is not enrichable from
   // outside, so we hide it and render the same ring+panel contract ourselves).
-  // The hide rule applies ONLY inside a dock that actually contains our entry
-  // (`:has(> [data-composer-stat="compact-tool"])`): on layouts where the dock
-  // slot does not render (non-composer variant / missing session) the stock
-  // ContextMeter stays visible instead of both meters disappearing.
+  // The hide rule applies ONLY inside a dock that actually contains our entry:
+  // `:has([data-composer-stat='compact-tool'])` uses a DESCENDANT selector (NO `>`)
+  // because the slot renderer wraps every list entry in a `display: contents`
+  // `<div data-slot-item>` Anchor (scoped-slots.tsx) — our span is never a direct
+  // child of `[data-composer-dock]`. The trailing `>` matches the stock meter's
+  // root `<span style="anchor-name: --dsh-context-...">` directly under the dock,
+  // while `:not([data-composer-stat])` excludes our own marker span anyway.
   const STYLE_TEXT =
-    "[data-composer-dock]:has(> [data-composer-stat='compact-tool']) > span[style*='--dsh-context-']:not([data-composer-stat]) { display: none !important; }" +
+    "[data-composer-dock]:has([data-composer-stat='compact-tool']) > span[style*='--dsh-context-']:not([data-composer-stat]) { display: none !important; }" +
     ".dsh-compact-trigger:hover, .dsh-compact-trigger[aria-expanded='true'] {" +
     " background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-secondary); }" +
     ".dsh-compact-trigger:focus-visible { outline: 1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.5)); outline-offset: 1px; }"

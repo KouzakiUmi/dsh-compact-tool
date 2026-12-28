@@ -145,6 +145,11 @@ for(const [name,spec] of Object.entries(slotSpecs)) {
  assert.ok(React.isValidElement(React.createElement(list[0].component)));
 }
 assert.equal(styles.size,1);
+// Guard against wrapper regressions: slot list entries are wrapped in display:contents
+// Anchor elements, so :has(...) must use a descendant match (no `>` inside :has).
+const injectedCss=[...styles][0].textContent;
+assert.ok(injectedCss.includes(":has([data-composer-stat='compact-tool'])"),'dock hide CSS must scope via :has([data-composer-stat=...])');
+assert.ok(!/:has\([^)]*>/.test(injectedCss),'dock hide CSS must NOT use direct-child > inside :has (slot Anchor wrappers break it)');
 for(const f of effects.reverse()) await (await f)?.();
 for(const name of Object.keys(slotSpecs)) assert.equal(core.entriesOfSlot(name).length,0,name);
 assert.equal(styles.size,0);

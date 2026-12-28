@@ -1,6 +1,7 @@
-/** Token-count formatting and math shared by the bar and sliders. */
+/** Token-count formatting and math shared by the bar and sliders (Core 0.4.0-alpha.2+). */
 
-import { DEFAULTS, resolveRetention, type CompactConfig, type PolicyFields } from '../shared.js'
+import { DEFAULTS, applyPolicyPatch, isPureDeletionPatch, mergePolicy, policyRowsOf, resolveRetention, type CompactConfig, type MergedPolicy, type ModelPolicyConfig, type PolicyFields } from '../shared.js'
+import { validatePolicyConfig } from '../policy.js'
 
 export function formatTokens(value: number): string {
   if (value < 1_000) return String(Math.round(value))
@@ -13,23 +14,22 @@ export function formatTokens(value: number): string {
 }
 
 /**
- * Mirror of compaction-basic resolveCompactSpec: the trigger is the lower of
- * the ratio share of the window and what remains after the output reserve and
- * headroom are deducted.
+ * Mirror of compaction-basic resolveCompactSpec (0.4.0-alpha.2+):
+ * `floor(min(W * thresholdRatio, W - headroomTokens))` — the routed output
+ * reservation is NOT deducted from the trigger. Returns 0 when the pressure
+ * budget (`W - headroomTokens`) is non-positive.
  */
 export function thresholdTokens(
   contextWindow: number,
   thresholdRatio: number,
   headroomTokens: number,
-  reserveTokens: number,
 ): number {
-  const messageBudget = contextWindow - reserveTokens
-  const pressureBudget = messageBudget - headroomTokens
+  const pressureBudget = contextWindow - headroomTokens
   if (pressureBudget <= 0) return 0
   return Math.floor(Math.min(contextWindow * thresholdRatio, pressureBudget))
 }
 
-/** Mirror of the retain budget: ratio of the message budget, or the fixed row. */
+/** Verbatim tail budget (ONLY used when `retainTail` is true): ratio of `W - reserve`, or fixed. */
 export function retainTokens(
   contextWindow: number,
   reserveTokens: number,
@@ -42,56 +42,156 @@ export function retainTokens(
   return Math.floor(messageBudget * retainRatio)
 }
 
+/** Recent-dialogue quote cap (`resolveQuoteTokens` in Core); returns 0 in `retainTail` mode. */
+export function quoteTokens(
+  contextWindow: number | undefined,
+  retainTail: boolean,
+  quoteRatio: number,
+  quoteTokensCap: number,
+): number {
+  if (retainTail) return 0
+  if (contextWindow === undefined || contextWindow <= 0) return quoteTokensCap
+  return Math.min(quoteTokensCap, Math.floor(contextWindow * quoteRatio))
+}
+
+/** Mirror of compaction-basic output-cap.ts `fittedOutputCap`. */
+export function fittedOutputCap(maxTokens: number, contextWindow: number, inputTokens: number): number {
+  const room = contextWindow - inputTokens
+  return Math.min(maxTokens, Math.floor(room - Math.min(32_768, room / 4)))
+}
+
 /**
- * Mirrors the engine's runtime invariant for the state a CLEAR would leave
- * behind: `resolveCompactSpec` throws when the resolved retention reaches the
- * trigger (`retained >= trigger`), rejecting the whole configuration at
- * runtime. Clearing an override is statically legal — inheritance itself is
- * always valid — but when the window is known the inherited values can be
- * evaluated exactly, and if they already violate the invariant the clear only
- * moves the route from a valid override into a budget the engine refuses.
- * All four budget keys are gated — `thresholdRatio`/`headroomTokens` move
- * the trigger, `retainRatio`/`retainTokens` move the retention — because
- * clearing any of them shifts the resolved budget without the protection
- * the slider bounds give a deliberate drag. The remaining keys
- * (summarization pair, maxTokens, retry counts) never participate in the
- * invariant. The cleared key falls to `base`; every other key keeps the
- * row's own override.
+ * Runtime budget invariant enforced by Core `resolveCompactSpec` on a known
+ * routed window `W`: positive pressure budget, summary output room at the
+ * trigger (when no explicit summarization route is set), and (only with
+ * `retainTail`) positive message budget for ratio retention plus
+ * `retainTokens < thresholdTokens`. Static load-time rules are validated
+ * separately by `validatePolicyConfig`.
+ */
+export function runtimeBudgetCheck(
+  contextWindow: number | undefined,
+  reserveTokens: number,
+  merged: MergedPolicy,
+): { ok: boolean; reason?: string } {
+  if (contextWindow === undefined || contextWindow <= 0) return { ok: true }
+  const W = contextWindow
+  const T = thresholdTokens(W, merged.thresholdRatio, merged.headroomTokens)
+  if (W - merged.headroomTokens <= 0 || T <= 0) {
+    return { ok: false, reason: 'headroom' }
+  }
+  if (merged.summarizationProvider.length === 0) {
+    const summaryCap = fittedOutputCap(merged.maxTokens, W, T)
+    if (summaryCap < merged.minSummaryTokens) {
+      return { ok: false, reason: 'minSummaryTokens' }
+    }
+  }
+  if (merged.retainTail) {
+    if (merged.retainTokens === undefined) {
+      if (W - reserveTokens <= 0) return { ok: false, reason: 'reserve' }
+      const retained = Math.floor((W - reserveTokens) * merged.retainRatio)
+      if (retained >= T) return { ok: false, reason: 'retainRatio' }
+    } else if (merged.retainTokens >= T) {
+      return { ok: false, reason: 'retainTokens' }
+    }
+  }
+  return { ok: true }
+}
+
+/**
+ * Single candidate-write pre-check shared by `PolicyEditor` and the Dock
+ * quick sliders: applies the patch onto the RAW config via `applyPolicyPatch`
+ * (which refuses leaf patches over a whole `summaryToolResultLimits` marker),
+ * runs Core's load-time validation mirror `validatePolicyConfig`, then checks
+ * the resolved policy's runtime budget on the target route's `modelInfo`
+ * window (`runtimeBudgetCheck`). Pure: touches no draft, queue or remote.
+ */
+export function policyCandidateAllowed(args: {
+  override: boolean
+  globalRaw: CompactConfig
+  row: Partial<ModelPolicyConfig>
+  patch: Record<string, unknown>
+  contextWindow: number | undefined
+  reserveTokens: number
+  routeOverride?: ModelPolicyConfig | null
+}): boolean {
+  try {
+    if (!args.override) {
+      const candidate = structuredClone(args.globalRaw) as Record<string, unknown>
+      applyPolicyPatch(candidate, args.patch)
+      validatePolicyConfig(candidate as CompactConfig)
+      const merged = mergePolicy(candidate as CompactConfig, args.routeOverride ?? null)
+      return runtimeBudgetCheck(args.contextWindow, args.reserveTokens, merged).ok
+    }
+    const routePolicyList = (args.globalRaw as Record<string, unknown>).modelPolicies
+    if (routePolicyList !== undefined && !Array.isArray(routePolicyList)) return false
+    const provider = (args.row as ModelPolicyConfig).provider
+    const model = (args.row as ModelPolicyConfig).model
+    if (typeof provider !== 'string' || typeof model !== 'string') return false
+    const candidateRow: Record<string, unknown> = { ...args.row }
+    applyPolicyPatch(candidateRow, args.patch)
+    const cleanRow = structuredClone(candidateRow) as unknown as ModelPolicyConfig
+    const deletionsOnly = isPureDeletionPatch(args.patch)
+    const bare = Object.keys(cleanRow).every(k => k === 'provider' || k === 'model')
+    const nextRows = policyRowsOf(args.globalRaw).map(r => ({ ...r }))
+    const idx = nextRows.findIndex(r => r.provider === provider && r.model === model)
+    if (deletionsOnly && bare) {
+      if (idx >= 0) nextRows.splice(idx, 1)
+    } else if (idx < 0) nextRows.push(cleanRow)
+    else nextRows[idx] = cleanRow
+    const candidateGlobal: CompactConfig = { ...args.globalRaw, modelPolicies: nextRows }
+    validatePolicyConfig(candidateGlobal)
+    const effectiveRow = nextRows.find(r => r.provider === provider && r.model === model) ?? null
+    const merged = mergePolicy(candidateGlobal, effectiveRow)
+    return runtimeBudgetCheck(args.contextWindow, args.reserveTokens, merged).ok
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Whether clearing an override (`key` on `row` → inherit `globalRaw`) or
+ * removing the whole override row (`key === 'row'`) would move the route onto
+ * a budget that Core's `resolveCompactSpec` refuses at runtime on the known
+ * window. Runs the SAME `mergePolicy` + `runtimeBudgetCheck` pair for every key.
  */
 export function clearViolatesRuntimeInvariant(
   contextWindow: number | undefined,
   reserveTokens: number,
-  key: 'thresholdRatio' | 'headroomTokens' | 'retainRatio' | 'retainTokens',
-  row: PolicyFields,
-  base: PolicyFields,
+  key: keyof PolicyFields | 'row',
+  row: Partial<ModelPolicyConfig>,
+  globalRaw: CompactConfig,
 ): boolean {
   if (contextWindow === undefined || contextWindow <= 0) return false
-  const pick = <K extends keyof PolicyFields>(k: K): PolicyFields[K] | undefined =>
-    (k === key ? undefined : row[k]) ?? base[k]
-  const thresholdRatio = pick('thresholdRatio') ?? DEFAULTS.thresholdRatio
-  const headroom = pick('headroomTokens') ?? DEFAULTS.headroomTokens
-  // The retention must resolve in the engine's own order — the row's ratio
-  // outranks the global FIXED retention — so reuse resolveRetention against
-  // the post-clear row rather than merging keys by hand: a hand-merged
-  // object would let the global retainTokens shadow the row's retainRatio.
-  const postClearRow: PolicyFields = { ...row }
-  if (key === 'retainTokens') delete postClearRow.retainTokens
-  if (key === 'retainRatio') delete postClearRow.retainRatio
-  const retention = resolveRetention(base, postClearRow)
-  const retained = retainTokens(contextWindow, reserveTokens, retention.retainRatio ?? DEFAULTS.retainRatio, retention.retainTokens)
-  const trigger = thresholdTokens(contextWindow, thresholdRatio, headroom, reserveTokens)
-  return retained >= trigger
+  const postRow = key === 'row' ? null : ({ ...row } as ModelPolicyConfig)
+  if (postRow !== null) delete postRow[key as keyof PolicyFields]
+  const merged = mergePolicy(globalRaw, postRow)
+  return !runtimeBudgetCheck(contextWindow, reserveTokens, merged).ok
 }
 
-/** Bounds for edits to one scope, including the model policies it affects. */
-export function ratioSliderBounds(global: CompactConfig, policy?: PolicyFields) {  const threshold = policy?.thresholdRatio ?? global.thresholdRatio ?? DEFAULTS.thresholdRatio
-  const retention = resolveRetention(global, policy).retainRatio
-  let highestRetention = retention ?? 0
+/**
+ * Ratio slider bounds. The `retainRatio < thresholdRatio` relation only applies
+ * to scopes whose effective `retainTail` is true and that retain by ratio; quote
+ * mode never couples `thresholdRatio` to a retention ratio. Model-policy rows
+ * are read through `policyRowsOf` so a `!!js` array marker never throws.
+ */
+export function ratioSliderBounds(global: CompactConfig, policy?: PolicyFields): {
+  thresholdMin: number
+  thresholdMax: number
+  retainMin: number
+  retainMax: number
+} {
+  const threshold = policy?.thresholdRatio ?? global.thresholdRatio ?? DEFAULTS.thresholdRatio
+  const scopeRatioTail = (policy?.retainTail ?? global.retainTail ?? false)
+    && resolveRetention(global, policy).retainRatio !== undefined
+  const retention = scopeRatioTail ? resolveRetention(global, policy).retainRatio ?? 0 : 0
+  let highestRetention = retention
   let lowestThreshold = threshold
   if (policy === undefined) {
-    for (const model of global.modelPolicies ?? []) {
+    for (const model of policyRowsOf(global)) {
+      if ((model.retainTail ?? global.retainTail ?? false) !== true) continue
       if (model.thresholdRatio === undefined) {
-        highestRetention = Math.max(highestRetention, resolveRetention(global, model).retainRatio ?? 0)
+        const rowRatio = resolveRetention(global, model).retainRatio
+        if (rowRatio !== undefined) highestRetention = Math.max(highestRetention, rowRatio)
       }
       if (model.retainRatio === undefined && model.retainTokens === undefined) {
         lowestThreshold = Math.min(lowestThreshold, model.thresholdRatio ?? threshold)
@@ -103,11 +203,15 @@ export function ratioSliderBounds(global: CompactConfig, policy?: PolicyFields) 
   const thresholdPercent = Math.round(lowestThreshold * 100)
   const nextThreshold = (retentionPercent + Number(retentionPercent / 100 <= highestRetention)) / 100
   const previousRetention = (thresholdPercent - Number(thresholdPercent / 100 >= lowestThreshold)) / 100
-  const thresholdMin = Math.max(Math.min(0.4, threshold), Math.min(threshold, nextThreshold))
-  const retainMax = Math.max(
-    Math.min(0.6, previousRetention > 0 ? previousRetention : lowestThreshold / 2),
-    retention !== undefined && retention < lowestThreshold ? retention : 0,
-  )
+  const thresholdMin = scopeRatioTail
+    ? Math.max(Math.min(0.4, threshold), Math.min(threshold, nextThreshold))
+    : Math.min(0.4, threshold)
+  const retainMax = scopeRatioTail
+    ? Math.max(
+      Math.min(0.6, previousRetention > 0 ? previousRetention : lowestThreshold / 2),
+      retention !== undefined && retention < lowestThreshold ? retention : 0,
+    )
+    : 0.6
   return {
     thresholdMin,
     thresholdMax: Math.max(0.95, threshold),
@@ -117,26 +221,12 @@ export function ratioSliderBounds(global: CompactConfig, policy?: PolicyFields) 
 }
 
 /**
- * Runtime-token-domain guardrails for the fixed-token sliders.
- *
- * `resolveCompactSpec` enforces at RUNTIME — against the routed window and the
- * per-request output reserve, neither fully known at config time — that
- * `retainTokens(resolved) < thresholdTokens` and that the pressure budget
- * (window − reserve − headroom) stays positive. A violation does not just warn:
- * the model-switch path rejects the switch outright. The sliders cannot prove
- * the invariant (reserve is an estimate, the window differs per model), but
- * when a window IS known they must not offer values already past the line.
- * Everything is snapped to the 1024 grid the sliders step on.
- *
- * `retention` is the RESOLVED retention of the scope being edited
- * (`resolveRetention` output, possibly a fixed-token row — its own slider is
- * not capped against itself). The engine derives ratio-mode retain from the
- * MESSAGE budget (`window − reserve`, headroom NOT deducted); mirroring that
- * matters: passing 0 in ratio mode used to let the headroom slider offer
- * values that leave fewer trigger tokens than the ratio retention keeps —
- * a config the engine rejects at model-switch time. A negative cap means no
- * legal value exists; callers must collapse the control (disable), never
- * silently raise it to the static minimum.
+ * Runtime-token-domain bounds for the fixed-token sliders on a known window:
+ * `headroomTokens` must keep `W - headroom > 0`, and in `retainTail` mode leave
+ * room above the resolved retention (`retained < T` — with `W - headroom` on
+ * the left, reserve is NOT deducted a second time). `minSummaryTokens` output
+ * space constraints can be non-contiguous and are enforced exactly per
+ * candidate value by `runtimeBudgetCheck` before any write is scheduled.
  */
 export function tokenSliderBounds(
   contextWindow: number | undefined,
@@ -144,23 +234,25 @@ export function tokenSliderBounds(
   thresholdRatio: number,
   headroomTokens: number,
   retention: { retainRatio?: number | undefined; retainTokens?: number | undefined },
+  retainTail = true,
 ): { retainTokensMax: number | undefined; headroomTokensMax: number | undefined } {
   if (contextWindow === undefined || contextWindow <= 0) {
     return { retainTokensMax: undefined, headroomTokensMax: undefined }
   }
   const snapDown = (v: number): number => Math.floor(v / 1024) * 1024
-  // retainTokens must stay strictly below the trigger; grid values equal to the
-  // trigger already violate it, so cap one grid step below.
-  const trigger = thresholdTokens(contextWindow, thresholdRatio, headroomTokens, reserveTokens)
-  const retainCap = snapDown(trigger - 1)
-  // headroomTokens must leave the pressure budget above the resolved retention.
+  const windowHeadroomCap = snapDown(contextWindow - 1)
+  if (!retainTail) {
+    return { retainTokensMax: undefined, headroomTokensMax: windowHeadroomCap }
+  }
+  const trigger = thresholdTokens(contextWindow, thresholdRatio, headroomTokens)
+  const retainCap = trigger > 0 ? snapDown(trigger - 1) : 0
   const messageBudget = contextWindow - reserveTokens
   const retainEstimate = retention.retainTokens !== undefined
     ? retention.retainTokens
     : Math.floor(Math.max(messageBudget, 0) * (retention.retainRatio ?? 0))
-  const headroomCap = snapDown(contextWindow - reserveTokens - retainEstimate - 1)
+  const headroomCap = snapDown(Math.min(contextWindow - 1, contextWindow - retainEstimate - 1))
   return {
     retainTokensMax: retainCap,
-    headroomTokensMax: headroomCap,
+    headroomTokensMax: Math.min(windowHeadroomCap, headroomCap),
   }
 }

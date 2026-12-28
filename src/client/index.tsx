@@ -24,10 +24,10 @@ export const inject = ['remote', 'slots', 'locale']
 
 export function apply(ctx: Context): void {
   // Host Remote namespace. $mount resolves asynchronously; the namespace
-  // handle becomes visible as `remote.compactTool` once it settles. Slot and
-  // locale registration must not wait on it — an async apply that awaits the
-  // mount before registering never reaches the slot writes (Cordis does not
-  // await the apply return value either).
+  // handle becomes visible as `remote:compactTool` (with `remote.compactTool`
+  // property alias) once it settles. Slot and locale registration must not
+  // wait on it — an async apply that awaits the mount before registering never
+  // reaches the slot writes.
   const mounted: Promise<(() => Promise<void>) | undefined> =
     Promise.resolve(ctx.remote.$mount(compactToolRemote) as unknown)
       .then(unmount => unmount as (() => Promise<void>) | undefined)
@@ -35,8 +35,8 @@ export function apply(ctx: Context): void {
     try {
       const unmount = await mounted
       try {
-        setRemoteHandle((ctx.get('remote.compactTool') ?? ctx.remote.compactTool) as CompactToolCalls)
-        console.info('[dsh-compact-tool] remote.compactTool mounted')
+        setRemoteHandle((ctx.get('remote:compactTool') ?? ctx.remote.compactTool) as CompactToolCalls)
+        console.info('[dsh-compact-tool] remote:compactTool mounted')
       } catch (error) {
         console.error('[dsh-compact-tool] remote.compactTool missing after mount:', error)
       }
@@ -65,15 +65,12 @@ export function apply(ctx: Context): void {
 
   // Dock entry REPLACES the built-in ContextMeter (it is not enrichable from
   // outside, so we hide it and render the same ring+panel contract ourselves).
-  // The hide rule keys on the stock meter's root span: the only dock child
-  // carrying a `--dsh-context-*` anchor-name without `data-composer-stat` —
-  // StatsPills and our own entry both follow that attribute convention, so a
-  // host markup change degrades to two meters, never to a missing meter.
-  // The trigger's interactive states (hover / expanded) also live here: they
-  // need pseudo-classes, which inline styles cannot express. Values mirror
-  // ContextMeter.module.css `.trigger` exactly.
+  // The hide rule applies ONLY inside a dock that actually contains our entry
+  // (`:has(> [data-composer-stat="compact-tool"])`): on layouts where the dock
+  // slot does not render (non-composer variant / missing session) the stock
+  // ContextMeter stays visible instead of both meters disappearing.
   const STYLE_TEXT =
-    "[data-composer-dock] > span[style*='--dsh-context-']:not([data-composer-stat]) { display: none !important; }" +
+    "[data-composer-dock]:has(> [data-composer-stat='compact-tool']) > span[style*='--dsh-context-']:not([data-composer-stat]) { display: none !important; }" +
     ".dsh-compact-trigger:hover, .dsh-compact-trigger[aria-expanded='true'] {" +
     " background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-secondary); }" +
     ".dsh-compact-trigger:focus-visible { outline: 1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.5)); outline-offset: 1px; }"

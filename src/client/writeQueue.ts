@@ -19,6 +19,8 @@
  */
 
 /** Canonical scope for the global policy row. */
+import { canCombinePolicyPatches, combinePolicyPatches } from '../shared.js'
+
 export const GLOBAL_SCOPE = 'global'
 
 /** Canonical scope for one exact provider/model override row. */
@@ -197,9 +199,17 @@ export function scheduleWrite(
 ): void {
   const state = stateOf(scope)
   state.gen += 1
+  // Cross-semantics ordering (e.g. `summaryToolResultLimits: null` whole delete
+  // followed by a leaf patch): an incremental merge cannot represent "delete
+  // all existing leaves, then set these". Flush the older pending write onto
+  // the serial chain FIRST, then schedule this patch as its own write so wire
+  // order and persisted state equal sequential application.
+  if (state.pending !== null && !canCombinePolicyPatches(state.pending.patch, patch)) {
+    firePending(scope)
+  }
   const existing = state.pending
   const isNew = existing === null
-  const mergedPatch = isNew ? patch : { ...existing!.patch, ...patch }
+  const mergedPatch = isNew ? structuredClone(patch) : combinePolicyPatches(existing!.patch, patch)
   // Composition rules for a merge: the PATCH unions key-by-key (later wins,
   // keeping dependent writes atomic); the COMMIT is the latest submitter's
   // (one remote write for the union); the LIFECYCLE hooks accumulate so

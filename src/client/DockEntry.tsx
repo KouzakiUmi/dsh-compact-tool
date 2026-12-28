@@ -48,10 +48,10 @@ import {
   useModelRoute,
   type UseProjection,
 } from './sessionKit.js'
-import { clearViolatesRuntimeInvariant, formatTokens, ratioSliderBounds, retainTokens as retainOf, thresholdTokens as thresholdOf, tokenSliderBounds } from './format.js'
+import { clearViolatesRuntimeInvariant, formatTokens, policyCandidateAllowed, quoteTokens as quoteOf, ratioSliderBounds, retainTokens as retainOf, thresholdTokens as thresholdOf, tokenSliderBounds } from './format.js'
 import type { LiveBreakdown } from './BudgetBar.tsx'
 import { Check, MiniSlider, SaveStatus } from './controls.tsx'
-import { DEFAULTS, resolveRetention, type MergedPolicy } from '../shared.js'
+import { DEFAULTS, applyPolicyPatch, mergePolicy, type CompactConfig, type MergedPolicy } from '../shared.js'
 import type {
   EffectiveResult,
   ModelInfoResult,
@@ -330,10 +330,7 @@ export function DockEntry(props: DockEntryProps): JSX.Element | null {
     const { provider, model } = route
     setPolicy(prev => {
       const next: Record<string, unknown> = { provider, model, ...(prev ?? {}) }
-      for (const [key, value] of Object.entries(patchObj)) {
-        if (value === null) delete next[key]
-        else next[key] = value
-      }
+      applyPolicyPatch(next, patchObj)
       const hasFields = Object.keys(next).some(k => k !== 'provider' && k !== 'model')
       return hasFields ? next as unknown as ModelPolicyConfig : null
     })
@@ -361,19 +358,17 @@ export function DockEntry(props: DockEntryProps): JSX.Element | null {
 
   const onField = (key: string, value: unknown): void => applyFields({ [key]: value })
 
-  // The amber tick marks the REAL trigger point, not the raw thresholdRatio:
-  // threshold = floor(min(W*ratio, W - reserve - headroom)). With the default
-  // headroom that is ~42% of the window, not 80% — the ratio alone would put
-  // the tick (and the amber warning) far past where the engine already fired.
-  // The reserve estimate is shared module-wide (settings page, dialog, dock)
-  // so every entry draws the trigger at the same position.
-  const reserve = useSyncExternalStore(reserveStore().subscribe, reserveStore().getSnapshot)
+  // The amber tick marks the REAL trigger point on Core 0.4.0-alpha.2+:
+  // threshold = floor(min(W*ratio, W - headroom)) — output reserve is NOT
+  // deducted from the trigger anymore. Percent is for caption/tooltip only;
+  // the amber warning compares tokens directly (`projected >= threshold`).
   const ratio = policy?.thresholdRatio ?? base?.thresholdRatio ?? DEFAULTS.thresholdRatio
   const headroom = policy?.headroomTokens ?? base?.headroomTokens ?? DEFAULTS.headroomTokens
   const w = pressure?.contextWindow
+  const triggerTokensRing = w !== undefined && w > 0 ? thresholdOf(w, ratio, headroom) : 0
   const percent = route !== undefined && useProjection !== undefined
     ? (w !== undefined && w > 0
-      ? Math.round((thresholdOf(w, ratio, headroom, reserve) / w) * 100)
+      ? Math.round((triggerTokensRing / w) * 100)
       : Math.round(ratio * 100))
     : undefined
 
@@ -425,7 +420,7 @@ export function DockEntry(props: DockEntryProps): JSX.Element | null {
 
   // Usage-reached-trigger state: the fill flips to the trigger amber so the
   // ring itself warns that compaction is imminent (the caption stays usage %).
-  const atTrigger = enabled && percent !== undefined && usedPct >= percent
+  const atTrigger = enabled && w !== undefined && w > 0 && triggerTokensRing > 0 && projected >= triggerTokensRing
   const reading = enabled && pressure?.contextWindow !== undefined ? `${Math.round(usedPct)}%` : '—'
   const tick = percent !== undefined ? Math.min(99, Math.max(1, percent)) : undefined
 
@@ -497,6 +492,7 @@ export function DockEntry(props: DockEntryProps): JSX.Element | null {
           panelRef={panelRef}
           anchorRef={rootRef}
           base={base ?? null}
+          globalRaw={effective.state.status === 'ready' ? (effective.state.value?.global ?? null) : null}
           policy={policy}
           setPolicy={setPolicy}
           draft={draft}
@@ -533,6 +529,7 @@ interface DockPopoverProps {
   /** Global baseline (WITHOUT this route's override), shared with the trigger.
       Sliders read `policy ?? base`, so ⟲ shows the inherited value at once. */
   base: MergedPolicy | null
+  globalRaw: CompactConfig | null
   policy: ModelPolicyConfig | null
   setPolicy: Dispatch<SetStateAction<ModelPolicyConfig | null>>
   draft: SaveState
@@ -567,9 +564,9 @@ function legendRow(label: string, value: string, color?: string): JSX.Element {
   )
 }
 
-function DockPopover(props: DockPopoverProps): JSX.Element {
+export function DockPopover(props: DockPopoverProps): JSX.Element {
   const { provider, model } = props.route
-  const { useProjection, t, draft, base, policy, setPolicy, onField, onFields } = props
+  const { useProjection, t, draft, policy, setPolicy, onField, onFields } = props
 
   // `modelInfo` only supplies the context-window estimate when live pressure
   // is absent; policy/base/onField are hoisted to DockEntry (shared with the
@@ -589,58 +586,70 @@ function DockPopover(props: DockPopoverProps): JSX.Element {
     toolsTokens: breakdown?.toolsTokens,
     messageTokens: breakdown?.messageTokens,
   }
-  const contextWindow = live?.contextWindow
-    ?? (info.state.status === 'ready' ? info.state.value?.contextWindow : undefined)
+  // Runtime write guardrails read the target route's `modelInfo` window, not
+  // the non-atomic pressure projection (which can lag a model switch).
+  const contextWindow = info.state.status === 'ready' ? info.state.value?.contextWindow : undefined
+  const globalRaw = props.globalRaw ?? {}
+  const mergedRoute = mergePolicy(globalRaw, policy)
+  const hasBase = props.globalRaw !== null || props.base !== null
 
   const hasOverride = policy !== null
-  type NumericKey = 'thresholdRatio' | 'headroomTokens' | 'retainRatio' | 'retainTokens' | 'maxTokens' | 'compactionRetries' | 'maxOverflowRetries'
-  // Reset target is the GLOBAL baseline, never `merged` (which still carries
-  // the override). This makes ⟲ show the inherited value on the very next
-  // render instead of waiting for a soft reload.
+  type NumericKey = 'thresholdRatio' | 'headroomTokens' | 'retainRatio' | 'quoteRatio'
   const shown = (key: NumericKey): number =>
-    (policy?.[key] as number | undefined) ?? base?.[key] ?? 0
+    (mergedRoute[key] as number | undefined) ?? 0
   const overridden = (key: NumericKey): boolean =>
     typeof policy?.[key] === 'number'
 
-  // Shared reserve estimate: the settings page and the full dialog adjust it
-  // through the same store, so all three entries draw the trigger at one spot.
+  // Shared reserve estimate: only used to estimate ratio tail budgets when
+  // `retainTail` is on (it never moves the trigger on Core 0.4.0-alpha.2+).
   const reserve = useSyncExternalStore(reserveStore().subscribe, reserveStore().getSnapshot)
-  const bounds = ratioSliderBounds(base ?? {}, policy ?? {})
-  const retention = resolveRetention(base ?? {}, policy)
-  // Token-domain guardrail for the headroom mini slider, same rule as the
-  // full editors: when the window is known the slider must not offer a
-  // headroom that eats the whole pressure budget (which the engine rejects
-  // at runtime).
+  const bounds = ratioSliderBounds(globalRaw, policy ?? undefined)
+  const retention = mergedRoute.retainTokens !== undefined
+    ? { retainTokens: mergedRoute.retainTokens }
+    : { retainRatio: mergedRoute.retainRatio }
   const headroomCap = contextWindow !== undefined && contextWindow > 0
-    // The resolved retention carries the RATIO-mode budget too — passing 0
-    // here used to cap the headroom slider as if nothing was retained,
-    // offering values that leave fewer trigger tokens than the engine keeps.
-    ? tokenSliderBounds(contextWindow, reserve, shown('thresholdRatio'), shown('headroomTokens'), retention).headroomTokensMax
+    ? tokenSliderBounds(contextWindow, reserve, shown('thresholdRatio'), shown('headroomTokens'), retention, mergedRoute.retainTail).headroomTokensMax
     : undefined
 
   const windowPending = contextWindow === undefined && info.state.status === 'loading'
   const resetMark = (key: NumericKey): JSX.Element | undefined => {
     if (!overridden(key)) return undefined
-    // Resetting a window-dependent override mid-lookup shifts the effective
-    // budget toward values the runtime invariant may reject — same gate as
-    // the sliders and the inherit toggle. Ratio keys keep working: their
-    // bounds never depend on the window.
-    // Two independent gates: the pending gate (window unknown — nothing can
-    // be proven) and the invariant gate (window known — the post-clear
-    // inherited budget is evaluable exactly, and resetting into a violation
-    // the engine rejects at runtime is refused, same as the full editors).
-    const gated = (windowPending && (key === 'retainTokens' || key === 'headroomTokens'))
-      || ((key === 'retainTokens' || key === 'headroomTokens' || key === 'thresholdRatio' || key === 'retainRatio')
-        && clearViolatesRuntimeInvariant(contextWindow, reserve, key, policy ?? {}, base ?? {}))
+    const gated = windowPending || clearViolatesRuntimeInvariant(contextWindow, reserve, key, policy ?? {}, globalRaw)
     return (
       <button
         type="button"
         title={t('mini.reset')}
         style={{ border: 'none', background: 'transparent', color: '#e0af68', cursor: gated ? 'default' : 'pointer', fontSize: 12, padding: 0, opacity: gated ? 0.4 : 1 }}
         disabled={gated}
-        onClick={() => { onField(key, null) }}
+        onClick={() => { submitQuick({ [key]: null }) }}
       >⟲</button>
     )
+  }
+
+  // Quick sliders run the SAME shared candidate pre-check as PolicyEditor
+  // (load rules + target `modelInfo` window runtime budget) BEFORE touching
+  // the optimistic policy or the debounced remote queue. `windowPending`
+  // freezes every budget slider until the target model's window arrives.
+  const [quickBlocked, setQuickBlocked] = useState(false)
+  function submitQuick(patch: Record<string, unknown>): void {
+    if (windowPending) {
+      setQuickBlocked(true)
+      return
+    }
+    const allowed = policyCandidateAllowed({
+      override: true,
+      globalRaw,
+      row: policy ?? { provider, model },
+      patch,
+      contextWindow,
+      reserveTokens: reserve,
+    })
+    if (!allowed) {
+      setQuickBlocked(true)
+      return
+    }
+    setQuickBlocked(false)
+    onFields(patch)
   }
 
   // Manual anchoring, intentionally NOT CSS `position-anchor`: Chromium snaps
@@ -680,19 +689,19 @@ function DockPopover(props: DockPopoverProps): JSX.Element {
   const used = live?.pressureTokens ?? 0
   const projected = live?.projectedTokens ?? used
   const W = contextWindow ?? 0
-  const triggerTokens = W > 0 && base !== null
-    ? thresholdOf(W, shown('thresholdRatio'), shown('headroomTokens'), reserve)
+  const triggerTokens = W > 0 && hasBase
+    ? thresholdOf(W, shown('thresholdRatio'), shown('headroomTokens'))
     : 0
-  // Token share of the window, NOT the raw ratio: this number must agree with
-  // the tick position drawn on the bar above and the ring tick on the trigger.
   const triggerPct = W > 0 ? Math.round((triggerTokens / W) * 100) : 0
   const usedPct = W > 0 ? (Math.min(100, (used / W) * 100)) : 0
   const projPct = W > 0 ? Math.min(100, (projected / W) * 100) : 0
   const triggerX = W > 0 ? Math.min(100, (triggerTokens / W) * 100) : 0
-  const retainedTokens = W > 0 && base !== null
+  const retainedTokens = W > 0 && hasBase && mergedRoute.retainTail
     ? retainOf(W, reserve, retention.retainRatio ?? DEFAULTS.retainRatio, retention.retainTokens)
     : 0
-  const retainX = W > 0 ? Math.min(100, retainedTokens / W * 100) : 0
+  const quoteCapTokens = W > 0 ? quoteOf(W, mergedRoute.retainTail, mergedRoute.quoteRatio, mergedRoute.quoteTokens) : 0
+  const tailOrQuoteTokens = mergedRoute.retainTail ? retainedTokens : quoteCapTokens
+  const retainX = W > 0 ? Math.min(100, tailOrQuoteTokens / W * 100) : 0
 
   // Segments mirror ContextMeter: breakdown proportions scaled to live usage.
   const bTotal = (live?.systemTokens ?? 0) + (live?.toolsTokens ?? 0) + (live?.messageTokens ?? 0)
@@ -773,7 +782,7 @@ function DockPopover(props: DockPopoverProps): JSX.Element {
           )}
           <div title={`${t('bar.threshold')}: ${formatTokens(triggerTokens)}`} style={{ position: 'absolute', left: `calc(${triggerX}% - 1px)`, top: -2, bottom: -2, width: 2, background: TRIGGER_AMBER, borderRadius: 1 }} />
           {retainX > 0 && (
-            <div title={`${t('bar.retain')}: ${formatTokens(retainedTokens)}`} style={{ position: 'absolute', left: `${retainX}%`, top: 6, width: 2, height: 4, background: '#9ece6a', borderRadius: 1 }} />
+            <div title={`${mergedRoute.retainTail ? t('bar.retain') : t('bar.quote')}: ${formatTokens(tailOrQuoteTokens)}`} style={{ position: 'absolute', left: `${retainX}%`, top: 6, width: 2, height: 4, background: '#9ece6a', borderRadius: 1 }} />
           )}
         </div>
       ) : (
@@ -791,20 +800,26 @@ function DockPopover(props: DockPopoverProps): JSX.Element {
         )}
         {live !== undefined && legendRow(t('bar.live'), formatTokens(used))}
         {live !== undefined && projPct > 0 && legendRow(t('bar.projected'), formatTokens(projected), SEG.projected)}
-        {base !== null && W > 0 && legendRow(t('bar.threshold'), `${formatTokens(triggerTokens)} (${triggerPct}%)`, TRIGGER_AMBER)}
-        {base !== null && W > 0 && legendRow(t('bar.retain'), formatTokens(retainedTokens), '#9ece6a')}
-        {base !== null && legendRow(t('bar.headroom'), formatTokens(shown('headroomTokens')))}
+        {hasBase && W > 0 && legendRow(t('bar.threshold'), `${formatTokens(triggerTokens)} (${triggerPct}%)`, TRIGGER_AMBER)}
+        {hasBase && W > 0 && (mergedRoute.retainTail
+          ? legendRow(t('bar.retain'), formatTokens(retainedTokens), '#9ece6a')
+          : legendRow(t('bar.quote'), formatTokens(quoteCapTokens), '#9ece6a'))}
+        {hasBase && legendRow(t('bar.headroom'), formatTokens(shown('headroomTokens')))}
       </div>
 
       {/* Quick controls — the compact three; everything else lives in "更多设置". */}
-      {base !== null && (
+      {hasBase && (
         <div style={{ borderTop: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.18))', marginTop: 6, paddingTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+          {quickBlocked && (
+            <div style={{ color: '#e0af68', fontSize: 11, lineHeight: '15px' }}>{t('f.candidateBlocked')}</div>
+          )}
           <MiniSlider
             label={t('mini.trigger')}
             value={shown('thresholdRatio')}
             min={bounds.thresholdMin} max={bounds.thresholdMax} step={0.01}
             format={v => `${Math.round(v * 100)}%`}
-            onChange={v => { onField('thresholdRatio', v) }}
+            disabled={windowPending}
+            onChange={v => { submitQuick({ thresholdRatio: v }) }}
             extra={resetMark('thresholdRatio')}
           />
           <MiniSlider
@@ -812,21 +827,31 @@ function DockPopover(props: DockPopoverProps): JSX.Element {
             value={shown('headroomTokens')}
             min={Math.min(1024, Math.max(0, Math.min(262144, headroomCap ?? 262144)))}
             max={Math.max(0, Math.min(262144, headroomCap ?? 262144))} step={1024}
-            // Same pending-window gate as the full editor: headroom's cap
-            // depends on the window, and anything accepted before it arrives
-            // is already inside the debounced write pipeline.
-            disabled={contextWindow === undefined && info.state.status === 'loading'}
-            onChange={v => { onField('headroomTokens', v) }}
+            disabled={windowPending}
+            onChange={v => { submitQuick({ headroomTokens: v }) }}
             extra={resetMark('headroomTokens')}
           />
-          <MiniSlider
-            label={t('mini.retain')}
-            value={Math.min(bounds.retainMax, shown('retainRatio'))}
-            min={bounds.retainMin} max={bounds.retainMax} step={Math.min(0.01, bounds.retainMax)}
-            format={v => `${Math.round(v * 100)}%`}
-            onChange={v => { onFields({ retainRatio: v, retainTokens: null }) }}
-            extra={resetMark('retainRatio')}
-          />
+          {mergedRoute.retainTail ? (
+            <MiniSlider
+              label={t('mini.retain')}
+              value={Math.min(bounds.retainMax, shown('retainRatio'))}
+              min={bounds.retainMin} max={bounds.retainMax} step={Math.min(0.01, bounds.retainMax)}
+              format={v => `${Math.round(v * 100)}%`}
+              disabled={windowPending}
+              onChange={v => { submitQuick({ retainRatio: v, retainTokens: null }) }}
+              extra={resetMark('retainRatio')}
+            />
+          ) : (
+            <MiniSlider
+              label={t('mini.quote')}
+              value={Math.min(0.6, mergedRoute.quoteRatio)}
+              min={0.01} max={Math.max(0.6, mergedRoute.quoteRatio)} step={0.01}
+              format={v => `${Math.round(v * 100)}%`}
+              disabled={windowPending}
+              onChange={v => { submitQuick({ quoteRatio: v }) }}
+              extra={resetMark('quoteRatio')}
+            />
+          )}
         </div>
       )}
 
@@ -866,7 +891,7 @@ function DockPopover(props: DockPopoverProps): JSX.Element {
             // is exactly evaluable and an engine-rejected collapse is refused
             // (the inherited values are already broken for every route without
             // an override; fixing them is what re-enables this uncheck).
-            if (windowPending || clearViolatesRuntimeInvariant(contextWindow, reserve, 'headroomTokens', {}, base ?? {})) return
+            if (windowPending || clearViolatesRuntimeInvariant(contextWindow, reserve, 'row', policy ?? {}, globalRaw)) return
             setPolicy(null)
             // The pending field write (if any) flushes onto the chain ahead
             // of this removal, so the removal lands last and the row stays

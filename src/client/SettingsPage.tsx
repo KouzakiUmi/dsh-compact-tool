@@ -42,7 +42,7 @@ import type {
   ModelInfoResult,
   ModelPolicyConfig,
 } from '../shared.js'
-import { DEFAULTS, mergePolicy, type MergedPolicy, resolveRetention } from '../shared.js'
+import { DEFAULTS, applyPolicyPatch, mergePolicy, policyRowsOf, type MergedPolicy } from '../shared.js'
 
 export interface SettingsPageProps {
   close(): void
@@ -80,14 +80,13 @@ export function SettingsPage(props: SettingsPageProps): JSX.Element {
   // route's override), merged with the same single-source math the host's
   // effectiveFor uses. A server snapshot here lagged behind slider drags and
   // contradicted the dock/dialog meter, which reads `policy ?? base` live.
-  const barPolicy = useMemo((): MergedPolicy => {
+  const previewOverride = useMemo((): ModelPolicyConfig | null => {
     const c = draft.config ?? {}
-    if (previewModel === '') return mergePolicy(c, null)
+    if (previewModel === '') return null
     const { provider, model } = parseRoute(previewModel)
-    const rows = Array.isArray(c.modelPolicies) ? c.modelPolicies : []
-    const override = rows.find(p => p.provider === provider && p.model === model) ?? null
-    return mergePolicy(c, override)
+    return policyRowsOf(c).find(p => p.provider === provider && p.model === model) ?? null
   }, [draft.config, previewModel])
+  const barPolicy = useMemo((): MergedPolicy => mergePolicy(draft.config ?? {}, previewOverride), [draft.config, previewOverride])
 
   // Failure rollback + external-change convergence. The monolithic draft
   // spans every row, so applying must wait until NO write scope is dirty
@@ -216,13 +215,10 @@ export function SettingsPage(props: SettingsPageProps): JSX.Element {
     // Functional update against the LATEST draft: rapid edits to different
     // fields in one render batch must compose, not overwrite each other via a
     // stale `draft.config` closure.
-    draft.setConfig(prev => {
+      draft.setConfig(prev => {
       if (prev === null) return prev
       const next: Record<string, unknown> = { ...prev }
-      for (const [key, value] of Object.entries(patchObj)) {
-        if (value === null) delete next[key]
-        else next[key] = value
-      }
+      applyPolicyPatch(next, patchObj)
       return next as CompactConfig
     })
     debounce(GLOBAL_SCOPE, patchObj, {
@@ -249,15 +245,13 @@ export function SettingsPage(props: SettingsPageProps): JSX.Element {
     if (draft.config === null) return
     draft.setConfig(prev => {
       if (prev === null) return prev
-      const policies = (prev.modelPolicies ?? []).map(p => ({ ...p }))
+      if (prev.modelPolicies !== undefined && !Array.isArray(prev.modelPolicies)) return prev
+      const policies = policyRowsOf(prev).map(p => ({ ...p }))
       const index = policies.findIndex(p => p.provider === provider && p.model === model)
       const target: Record<string, unknown> = index < 0
         ? { provider, model }
         : { ...(policies[index] as unknown as Record<string, unknown>) }
-      for (const [key, value] of Object.entries(patchObj)) {
-        if (value === null) delete target[key]
-        else target[key] = value
-      }
+      applyPolicyPatch(target, patchObj)
       const hasFields = Object.keys(target).some(k => k !== 'provider' && k !== 'model')
       if (!hasFields) {
         // Host deletes the row when the last field is removed; mirror that
@@ -289,7 +283,8 @@ export function SettingsPage(props: SettingsPageProps): JSX.Element {
     // wire reply can take seconds. Show the row gone immediately.
     draft.setConfig(prev => {
       if (prev === null) return prev
-      const remaining = (prev.modelPolicies ?? []).filter(
+      if (prev.modelPolicies !== undefined && !Array.isArray(prev.modelPolicies)) return prev
+      const remaining = policyRowsOf(prev).filter(
         p => !(p.provider === provider && p.model === model),
       )
       return { ...prev, modelPolicies: remaining.length === 0 ? undefined : remaining }
@@ -346,7 +341,7 @@ draft.begin()
         </div>
         <PolicyEditor
           config={draft.config ?? {}}
-          base={mergedGlobal}
+          globalConfig={draft.config ?? {}}
           override={false}
           catalog={catalog.state.status === 'ready' ? catalog.state.value : null}
           t={t}
@@ -354,7 +349,7 @@ draft.begin()
           onFields={p => { applyGlobal(p) }}
           contextWindow={previewWindow}
           reserveTokens={reserve}
-          routePolicy={barPolicy}
+          routeOverride={previewOverride}
           capsPending={previewWindow === undefined && preview.state.status === 'loading'}
         />
       </div>
@@ -369,15 +364,14 @@ draft.begin()
             placeholder={t('select.model')}
             onChange={setPreviewModel}
           />
-          <ReserveField value={reserve} t={t} onChange={setReserveTokens} />
+          {barPolicy.retainTail && barPolicy.retainTokens === undefined && (
+            <ReserveField value={reserve} t={t} onChange={setReserveTokens} />
+          )}
         </div>
         {previewWindow !== undefined && previewWindow > 0 && (
           <BudgetBar
             contextWindow={previewWindow}
-            thresholdRatio={barPolicy.thresholdRatio}
-            headroomTokens={barPolicy.headroomTokens}
-            retainRatio={barPolicy.retainRatio}
-            retainTokens={barPolicy.retainTokens}
+            policy={barPolicy}
             reserveTokens={reserve}
             t={t}
           />
@@ -402,7 +396,8 @@ draft.begin()
             // this the new row stayed invisible until a page remount.
             draft.setConfig(prev => {
               if (prev === null) return prev
-              const policies = [...(prev.modelPolicies ?? [])]
+              if (prev.modelPolicies !== undefined && !Array.isArray(prev.modelPolicies)) return prev
+              const policies = policyRowsOf(prev).map(p => ({ ...p }))
               if (!policies.some(p => p.provider === provider && p.model === model)) {
                 policies.push({ provider, model })
               }
@@ -446,7 +441,7 @@ draft.begin()
  */
 function RowPolicyEditor(props: {
   policy: ModelPolicyConfig
-  mergedGlobal: MergedPolicy
+  globalConfig: CompactConfig
   catalog: CatalogResult | null
   reserveTokens: number
   t: Translator
@@ -461,7 +456,7 @@ function RowPolicyEditor(props: {
   return (
     <PolicyEditor
       config={policy}
-      base={props.mergedGlobal}
+      globalConfig={props.globalConfig}
       override
       catalog={props.catalog}
       t={t}
@@ -483,7 +478,7 @@ function RowPolicyEditor(props: {
 function RowRemoveButton(props: {
   provider: string
   model: string
-  mergedGlobal: MergedPolicy
+  globalConfig: CompactConfig
   reserveTokens: number
   t: Translator
   onRemove(provider: string, model: string): void
@@ -493,7 +488,7 @@ function RowRemoveButton(props: {
   }, [props.provider, props.model])
   const contextWindow = info.state.status === 'ready' ? info.state.value?.contextWindow : undefined
   // An empty row object is exactly the post-delete state: every key inherits.
-  const blocked = clearViolatesRuntimeInvariant(contextWindow, props.reserveTokens, 'headroomTokens', {}, props.mergedGlobal)
+  const blocked = clearViolatesRuntimeInvariant(contextWindow, props.reserveTokens, 'row', {}, props.globalConfig)
   const pending = info.state.status === 'loading'
   const disabled = blocked || pending
   return (
@@ -526,6 +521,7 @@ function PolicyList(props: {
   // host-side with a descriptive error.
   const rawPolicies = props.config?.modelPolicies
   const policies = Array.isArray(rawPolicies) ? rawPolicies : []
+  const policiesExpressionManaged = rawPolicies !== undefined && !Array.isArray(rawPolicies)
   const [adding, setAdding] = useState('')
   const [expanded, setExpanded] = useState<string | null>(null)
 
@@ -555,7 +551,7 @@ function PolicyList(props: {
               <RowRemoveButton
                 provider={policy.provider}
                 model={policy.model}
-                mergedGlobal={props.mergedGlobal}
+                globalConfig={props.config ?? {}}
                 reserveTokens={props.reserveTokens}
                 t={t}
                 onRemove={props.onRemove}
@@ -564,7 +560,7 @@ function PolicyList(props: {
             {open && (
               <RowPolicyEditor
                 policy={policy}
-                mergedGlobal={props.mergedGlobal}
+                globalConfig={props.config ?? {}}
                 catalog={props.catalog}
                 reserveTokens={props.reserveTokens}
                 t={t}
@@ -575,7 +571,10 @@ function PolicyList(props: {
           </div>
         )
       })}
-      {free.length > 0 && (
+      {policiesExpressionManaged && (
+        <p style={{ fontSize: 12, color: '#e0af68' }}>{t('policies.expressionLocked')}</p>
+      )}
+      {!policiesExpressionManaged && free.length > 0 && (
         <div style={row}>
           <Select
             value={adding}

@@ -2,13 +2,15 @@
  * The compaction budget bar: one horizontal track the width of the context
  * window, drawn like the composer context-pressure widget — colored segments
  * for the live usage breakdown when a session supplies it, a filled "usable
- * budget" area up to the trigger marker otherwise. Two markers ride the bar:
- * the compaction trigger (threshold) and the retain tail; a diamond shows the
- * live projected pressure so users can place the trigger relative to reality.
+ * budget" area up to the trigger marker otherwise. Markers ride the bar:
+ * the compaction trigger, the headroom shade at the tail, and either the
+ * verbatim-tail budget (`retainTail: true`) or the recent-dialogue quote cap
+ * (default quote mode). A diamond shows live projected pressure.
  */
 
 import type { CSSProperties } from 'react'
-import { formatTokens, retainTokens as retainOf, thresholdTokens as thresholdOf } from './format.js'
+import { DEFAULTS, type MergedPolicy } from '../shared.js'
+import { formatTokens, quoteTokens, retainTokens as retainOf, thresholdTokens as thresholdOf } from './format.js'
 import type { Translator } from './hooks.js'
 
 export interface LiveBreakdown {
@@ -26,12 +28,9 @@ export interface LiveBreakdown {
 
 export interface BudgetBarProps {
   contextWindow: number
-  thresholdRatio: number
-  headroomTokens: number
-  retainRatio: number
-  /** Fixed retention when set, including zero. */
-  retainTokens: number | undefined
-  /** Assumed per-request output reservation (slider-owned preview value). */
+  /** Fully resolved policy for the previewed route (`mergePolicy(rawGlobal, rawOverride)`). */
+  policy: MergedPolicy
+  /** Assumed per-request output reservation (only used in retainTail ratio mode). */
   reserveTokens: number
   live?: LiveBreakdown | undefined
   t: Translator
@@ -44,13 +43,15 @@ const SEG_COLORS = {
   messages: '#73daca',
   budget: 'rgba(122, 162, 247, 0.28)',
   headroom: 'rgba(255, 255, 255, 0.08)',
-  reserve: 'rgba(255, 158, 100, 0.35)',
 } as const
 
 export function BudgetBar(props: BudgetBarProps): JSX.Element {
-  const { contextWindow: W, t } = props
-  const threshold = thresholdOf(W, props.thresholdRatio, props.headroomTokens, props.reserveTokens)
-  const retain = retainOf(W, props.reserveTokens, props.retainRatio, props.retainTokens)
+  const { contextWindow: W, policy, t } = props
+  const threshold = thresholdOf(W, policy.thresholdRatio, policy.headroomTokens)
+  const retain = policy.retainTail
+    ? retainOf(W, props.reserveTokens, policy.retainRatio ?? DEFAULTS.retainRatio, policy.retainTokens)
+    : 0
+  const quote = quoteTokens(W, policy.retainTail, policy.quoteRatio, policy.quoteTokens)
   const live = props.live
   const used = live?.pressureTokens ?? 0
   const projected = live?.projectedTokens ?? used
@@ -106,7 +107,8 @@ export function BudgetBar(props: BudgetBarProps): JSX.Element {
     </span>
   )
 
-  const freeToHeadroom = W - props.reserveTokens - props.headroomTokens - used
+  const freeToHeadroom = W - props.policy.headroomTokens - used
+  const actualTriggerPct = W > 0 ? ((threshold / W) * 100).toFixed(1) : '0.0'
 
   return (
     <div style={{ padding: '10px 6px 4px' }}>
@@ -122,20 +124,18 @@ export function BudgetBar(props: BudgetBarProps): JSX.Element {
             }}
           />
         ))}
-        {/* output-reserve + headroom shades at the window tail */}
+        {/* headroom shade at the window tail (trigger = min(W*ratio, W-headroom)) */}
         <div style={{
           position: 'absolute',
           right: 0,
-          width: pct(props.headroomTokens + props.reserveTokens),
+          width: pct(policy.headroomTokens),
           height: '100%',
-          display: 'flex',
+          background: SEG_COLORS.headroom,
           pointerEvents: 'none',
-        }}>
-          <div style={{ flex: props.headroomTokens, background: SEG_COLORS.headroom }} />
-          <div style={{ flex: props.reserveTokens, background: SEG_COLORS.reserve }} />
-        </div>
+        }} />
         {threshold > 0 && marker(threshold, '#e0af68', `▲ ${t('bar.threshold')} ${formatTokens(threshold)}`, false)}
         {retain > 0 && marker(retain, '#9ece6a', `▼ ${t('bar.retain')} ${formatTokens(retain)}`, true)}
+        {quote > 0 && marker(quote, '#9ece6a', `▼ ${t('bar.quote')} ${formatTokens(quote)}`, true)}
         {live !== undefined && projected > 0 && (
           <div
             title={`${t('bar.projected')}: ${formatTokens(projected)}`}
@@ -164,10 +164,11 @@ export function BudgetBar(props: BudgetBarProps): JSX.Element {
             {legendRow(t('bar.seg.free'), formatTokens(Math.max(0, freeToHeadroom)))}
           </>
           : legendRow(t('bar.used'), `0 → ${formatTokens(threshold)}`)}
-        {legendRow(t('bar.threshold'), `${formatTokens(threshold)} (${Math.round(props.thresholdRatio * 100)}%)`, '#e0af68')}
-        {legendRow(t('bar.retain'), formatTokens(retain), '#9ece6a')}
-        {legendRow(t('bar.headroom'), formatTokens(props.headroomTokens), SEG_COLORS.headroom)}
-        {legendRow(t('bar.reserve'), formatTokens(props.reserveTokens), SEG_COLORS.reserve)}
+        {legendRow(t('bar.threshold'), `${formatTokens(threshold)} (${actualTriggerPct}%)`, '#e0af68')}
+        {policy.retainTail
+          ? legendRow(t('bar.retain'), formatTokens(retain), '#9ece6a')
+          : legendRow(t('bar.quote'), formatTokens(quote), '#9ece6a')}
+        {legendRow(t('bar.headroom'), formatTokens(policy.headroomTokens), SEG_COLORS.headroom)}
       </div>
     </div>
   )

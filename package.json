@@ -1,6 +1,6 @@
 {
   "name": "@mileskent/dsh-compact-tool",
-  "version": "0.1.8",
+  "version": "0.2.0",
   "repository": { "type": "git", "url": "git+https://github.com/KouzakiUmi/dsh-compact-tool.git" },
   "homepage": "https://github.com/KouzakiUmi/dsh-compact-tool#readme",
   "bugs": { "url": "https://github.com/KouzakiUmi/dsh-compact-tool/issues" },
@@ -23,15 +23,13 @@
     "README.md"
   ],
   "engines": {
-    "dsh": ">=0.2.0-rc.2"
+    "dsh": ">=0.4.0-alpha.2"
   },
   "dsh": {
     "compatibility": {
-      "runtime": ">=0.2.0-rc.2",
+      "runtime": ">=0.4.0-alpha.2",
       "verified": [
-        "0.2.2-rc.3",
-        "0.3.0-rc.2",
-        "0.4.0-alpha.1"
+        "0.4.0-rc.1"
       ]
     },
     "bundle": {
@@ -53,7 +51,9 @@
   "scripts": {
     "build": "node build.mjs",
     "watch": "node build.mjs --watch",
-    "test:dsh-runtime": "node scripts/test-dsh-runtime.mjs"
+    "test:dsh-runtime": "node scripts/test-dsh-runtime.mjs",
+    "test:policy": "node scripts/test-policy-contract.mjs",
+    "test:guards": "node scripts/test-client-guards.mjs"
   },
   "keywords": [
     "dsh",

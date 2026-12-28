@@ -21,8 +21,14 @@ import {
   COMPACTION_ENTRY_ID,
   COMPACT_TOOL_NS,
   DEFAULTS,
+  GLOBAL_KEYS,
+  POLICY_KEYS,
+  SUMMARY_LIMIT_KEYS,
+  applyPolicyPatch,
+  isJsExpr,
+  isPureDeletionPatch,
   mergePolicy,
-  resolveRetention,
+  policyRowsOf,
   type CatalogResult,
   type CompactConfig,
   type DescribeResult,
@@ -33,6 +39,7 @@ import {
   type PolicyPatch,
 } from './shared.js'
 import { COMPACTION_PLUGIN_NAME, compactionRows, effectiveCompactionRows, presetCompactionEntries, presetIdOf, type PluginRow } from './targets.js'
+import { PolicyValidationError, positionsIntersect, validatePolicyConfig } from './policy.js'
 
 interface EditorEntry {
   readonly fiber?: { readonly state?: number | undefined } | undefined
@@ -81,14 +88,113 @@ type EntryEdit = (
   inherited: Record<string, unknown>,
 ) => Record<string, unknown>
 
-/** Field whitelist for one policy (mirrors BasicCompactionConfig keys). */
-const POLICY_KEYS = [
-  'thresholdRatio', 'headroomTokens', 'retainRatio', 'retainTokens',
-  'summarizationProvider', 'summarizationModel', 'maxTokens',
-  'compactionRetries', 'maxOverflowRetries',
-] as const
+/**
+ * Remove keys that Core 0.4.0-alpha.1+ rejects from an existing compaction
+ * config: only the retired `compactionRetries` key itself is deleted (never
+ * renamed to `maxPressureFailures`, never touching any other field). Returns
+ * true when anything was removed. Lets users on presets that still carry an
+ * explicit `compactionRetries` recover with any ordinary save instead of being
+ * permanently locked out by `unknown key` validation.
+ */
+function stripRetiredKeys(draft: Record<string, unknown>): boolean {
+  let changed = false
+  if (Object.hasOwn(draft, 'compactionRetries')) {
+    delete draft.compactionRetries
+    changed = true
+  }
+  if (Array.isArray(draft.modelPolicies)) {
+    for (const row of draft.modelPolicies) {
+      if (row !== null && typeof row === 'object' && Object.hasOwn(row as object, 'compactionRetries')) {
+        delete (row as Record<string, unknown>).compactionRetries
+        changed = true
+      }
+    }
+  }
+  return changed
+}
 
-const GLOBAL_KEYS = [...POLICY_KEYS, 'modelPolicies', 'auto'] as const
+/**
+ * RPC entry key whitelist: unknown keys are REJECTED loudly, never silently
+ * filtered into an empty patch (which used to turn `{ unsupported: 10 }` into a
+ * bare `{ provider, model }` upsert). The sole retired-key exception is
+ * `compactionRetries: null`, an explicit request to delete a leftover key.
+ * `summaryToolResultLimits` sub-keys submitted by the caller are also checked
+ * against a strict leaf whitelist so typos cannot be silently dropped.
+ */
+function sanitizeCheckedPatch(patch: Record<string, unknown>, allowedKeys: readonly string[], label: string): Record<string, unknown> {
+  const allowed = new Set<string>(allowedKeys)
+  const clean: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(patch)) {
+    if (key === 'compactionRetries') {
+      if (value === null) clean[key] = null
+      else {
+        throw new RemoteError('compact-tool/invalid', `compact-tool rejected the write: ${label}: unknown key "compactionRetries"`, {})
+      }
+      continue
+    }
+    if (!allowed.has(key)) {
+      throw new RemoteError('compact-tool/invalid', `compact-tool rejected the write: ${label}: unknown key "${key}"`, {})
+    }
+    if (key === 'summaryToolResultLimits' && value !== null && typeof value === 'object' && !Array.isArray(value) && !isJsExpr(value)) {
+      for (const subKey of Object.keys(value as Record<string, unknown>)) {
+        if (!(SUMMARY_LIMIT_KEYS as readonly string[]).includes(subKey)) {
+          throw new RemoteError('compact-tool/invalid', `compact-tool rejected the write: ${label}: unknown key "summaryToolResultLimits.${subKey}"`, {})
+        }
+      }
+    }
+    clean[key] = value
+  }
+  return clean
+}
+
+/** True when a patch value is a `summaryToolResultLimits` leaf patch (object, not null/marker). */
+function isLimitsLeafPatch(value: unknown): boolean {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) && !isJsExpr(value)
+}
+
+/** Convergence descriptor value for a `summaryToolResultLimits` touch. */
+function limitsConvergenceValue(value: unknown): true | string[] {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value) && !isJsExpr(value)) {
+    return Object.keys(value as Record<string, unknown>)
+  }
+  return true
+}
+
+/**
+ * Converge only the touched `summaryToolResultLimits` leaves from `truthLimits`
+ * onto `targetConfig`, leaving this preset's independently set sub-keys intact.
+ * Returns nothing; mutates `targetConfig` in place.
+ */
+function convergeLimitLeaves(
+  targetConfig: Record<string, unknown>,
+  truthLimits: unknown,
+  scopeValue: true | string[] | undefined,
+): void {
+  if (scopeValue === undefined) return
+  if (scopeValue === true) {
+    if (truthLimits === undefined || (isJsExpr(truthLimits))) {
+      if (truthLimits === undefined) delete targetConfig.summaryToolResultLimits
+      // Never clone an unevaluated expression into a preset that did not have it.
+    } else {
+      targetConfig.summaryToolResultLimits = structuredClone(truthLimits)
+    }
+    return
+  }
+  // Leaf-scoped: only touch sub-keys named in scopeValue.
+  if (isJsExpr(truthLimits)) return
+  const truthRec = (truthLimits !== null && typeof truthLimits === 'object' ? truthLimits : {}) as Record<string, unknown>
+  const curRaw = targetConfig.summaryToolResultLimits
+  if (isJsExpr(curRaw)) return
+  const next: Record<string, unknown> = curRaw !== null && typeof curRaw === 'object' && !Array.isArray(curRaw)
+    ? { ...(curRaw as Record<string, unknown>) }
+    : {}
+  for (const subKey of scopeValue) {
+    if (truthRec[subKey] === undefined) delete next[subKey]
+    else next[subKey] = structuredClone(truthRec[subKey])
+  }
+  if (Object.keys(next).length === 0) delete targetConfig.summaryToolResultLimits
+  else targetConfig.summaryToolResultLimits = next
+}
 
 /** Per-provider cap for model discovery in `catalog()`. */
 const LIST_MODELS_TIMEOUT_MS = 10_000
@@ -238,7 +344,7 @@ export class CompactToolController extends TypertRemoteService {
    * @returns number of entries edited (the awaited primary edit counts as 1).
    */
   private async editCompactions(
-    mutate: (config: CompactConfig) => void,
+    mutate: (config: CompactConfig, isPrimary: boolean, label: string) => void,
     /**
      * Keys this write touches, for catch-up convergence: when a secondary
      * preset's edit fails and is retried late, only THESE keys converge to
@@ -273,7 +379,7 @@ export class CompactToolController extends TypertRemoteService {
   }
 
   private async editCompactionsInner(
-    mutate: (draft: CompactConfig) => void,
+    mutate: (draft: CompactConfig, isPrimary: boolean, label: string) => void,
     convergence: Readonly<Record<string, unknown>>,
   ): Promise<number> {
     const targets = this.targets()
@@ -297,19 +403,21 @@ export class CompactToolController extends TypertRemoteService {
       const rows = target.rows
       const change: EntryEdit = rows === undefined
         ? (current) => {
-            // Same certifiability union as the preset path, single-config
-            // scope: Rule A (write positions inside already-deferred steps)
-            // plus Rule B (deferrals the write itself creates — the multiset
-            // comparison is the only change between the two validations).
+            const draft = structuredClone(current) as CompactConfig
+            // Retired-key cleanup happens before the pre-write baseline so a
+            // leftover `compactionRetries` neither fails pre-validation nor
+            // pollutes the deferral multiset comparison.
+            if (stripRetiredKeys(draft as Record<string, unknown>)) {
+              this.ctx.logger.info(`dsh-compact-tool: removed retired compactionRetries key(s) on "${target.entry.options.id}"`)
+            }
             const legacyPreBag = new Map<string, number>()
             let legacyPreValid = true
             try {
-              validateCompactConfig(structuredClone(current) as CompactConfig, legacyPreBag)
+              validateCompactConfig(structuredClone(draft) as CompactConfig, legacyPreBag)
             } catch {
               legacyPreValid = false
             }
-            const draft = structuredClone(current) as CompactConfig
-            mutate(draft)
+            mutate(draft, true, target.entry.options.id)
             // The legacy row IS the whole plugin config: validate it directly.
             const legacyDeferred = new Map<string, number>()
             validateCompactConfig(draft, legacyDeferred)
@@ -336,6 +444,26 @@ export class CompactToolController extends TypertRemoteService {
             // row would crash or fail validation of a write whose EFFECTIVE
             // content is perfectly legal.
             const certSnapshots = new Map<unknown, { hadConfig: boolean, snapshot: Record<string, unknown> }>()
+            // Certifiability snapshots keep the byte-exact ORIGINAL content so
+            // a refused write restores even retired keys it did not own;
+            // pre-validation runs AFTER stripping retired keys on a detached
+            // clone so pre/post deferral multisets share one baseline.
+            for (const row of effectiveCompactionRows(current.plugins)) {
+              certSnapshots.set(row, {
+                hadConfig: row.config !== undefined,
+                snapshot: structuredClone((row.config ?? {}) as Record<string, unknown>),
+              })
+            }
+            let strippedHere = false
+            for (const row of effectiveCompactionRows(current.plugins)) {
+              const cleaned = structuredClone((row.config ?? {}) as Record<string, unknown>)
+              if (stripRetiredKeys(cleaned)) strippedHere = true
+              if (isEmptyConfig(cleaned)) delete row.config
+              else row.config = cleaned
+            }
+            if (strippedHere) {
+              this.ctx.logger.info(`dsh-compact-tool: removed retired compactionRetries key(s) on preset "${target.preset ?? target.entry.options.id}"`)
+            }
             // Pre-write validation multisets: certifiability is not only
             // "does the write land inside a step already deferred" — a write
             // can also CREATE a deferred step that did not exist before
@@ -350,10 +478,6 @@ export class CompactToolController extends TypertRemoteService {
             // refused, the safe direction).
             const preValidate = new Map<unknown, { bag: Map<string, number>, valid: boolean }>()
             for (const row of effectiveCompactionRows(current.plugins)) {
-              certSnapshots.set(row, {
-                hadConfig: row.config !== undefined,
-                snapshot: structuredClone((row.config ?? {}) as Record<string, unknown>),
-              })
               const bag = new Map<string, number>()
               let valid = true
               try {
@@ -365,7 +489,7 @@ export class CompactToolController extends TypertRemoteService {
             }
             for (const row of effectiveCompactionRows(current.plugins)) {
               const config = (row.config ?? {}) as CompactConfig
-              mutate(config)
+              mutate(config, target === read, target.preset ?? target.entry.options.id)
               // An empty object serialises as `config: {}`, while the bundle
               // layer declares that row with NO config key. Keeping `{}` makes
               // `next` differ from `inherited` forever, so ConfigEditor never
@@ -596,7 +720,7 @@ export class CompactToolController extends TypertRemoteService {
                     continue
                   }
                   const truthRows = policyRowsOf(truth)
-                  const routes = (Array.isArray(scopeValue) ? scopeValue : []) as Array<{ provider: string, model: string, fields?: string[], deletionsOnly?: boolean }>
+                  const routes = (Array.isArray(scopeValue) ? scopeValue : []) as Array<{ provider: string, model: string, fields?: string[], deletionsOnly?: boolean, limitKeys?: true | string[] }>
                   if (routes.length > 0) {
                     const rows = Array.isArray(configMap.modelPolicies)
                       ? [...configMap.modelPolicies] as Array<Record<string, unknown>>
@@ -631,7 +755,7 @@ export class CompactToolController extends TypertRemoteService {
                         // would never have touched those either.
                         if (index >= 0) {
                           const targetRow = { ...(rows[index] as Record<string, unknown>) }
-                          for (const field of route.fields) delete targetRow[field]
+                          deleteConvergedFields(targetRow, route.fields, route.limitKeys)
                           const survivors = Object.keys(targetRow).filter(
                             key => key !== 'provider' && key !== 'model' && targetRow[key] !== undefined,
                           )
@@ -653,7 +777,11 @@ export class CompactToolController extends TypertRemoteService {
                         // the written fields.
                         const created: Record<string, unknown> = { provider: route.provider, model: route.model }
                         for (const field of route.fields) {
-                          if (truthRow[field] !== undefined) created[field] = structuredClone(truthRow[field])
+                          if (field === 'summaryToolResultLimits') {
+                            convergeLimitLeaves(created, truthRow.summaryToolResultLimits, route.limitKeys ?? true)
+                          } else if (truthRow[field] !== undefined) {
+                            created[field] = structuredClone(truthRow[field])
+                          }
                         }
                         const bare = Object.keys(created).every(key => key === 'provider' || key === 'model')
                         if (!(bare && route.deletionsOnly === true)) rows.push(created)
@@ -666,6 +794,10 @@ export class CompactToolController extends TypertRemoteService {
                       // propagates too.
                       const target_row = { ...(rows[index] as Record<string, unknown>) }
                       for (const field of route.fields) {
+                        if (field === 'summaryToolResultLimits') {
+                          convergeLimitLeaves(target_row, truthRow.summaryToolResultLimits, route.limitKeys ?? true)
+                          continue
+                        }
                         if (truthRow[field] === undefined) delete target_row[field]
                         else target_row[field] = structuredClone(truthRow[field])
                       }
@@ -684,6 +816,14 @@ export class CompactToolController extends TypertRemoteService {
                     if (rows.length === 0) delete configMap.modelPolicies
                     else configMap.modelPolicies = rows
                   }
+                  continue
+                }
+                if (key === 'summaryToolResultLimits') {
+                  const limitScope = convergence.summaryToolResultLimits
+                  const scopeList: true | string[] = Array.isArray(limitScope)
+                    ? limitScope as string[]
+                    : true
+                  convergeLimitLeaves(configMap, truthMap.summaryToolResultLimits, scopeList)
                   continue
                 }
                 // Scalar keys: skip keys the primary manages by expression —
@@ -717,88 +857,27 @@ export class CompactToolController extends TypertRemoteService {
                 error = caught
               }
               const pre = preStates.get(row)
-              if (pre !== undefined && pre.valid) {
-                // The row was VALID before the copy and invalid after: the
-                // copy itself produced the invalid combination (the truth's
-                // written values clash with this preset's independent keys —
-                // e.g. its own retainRatio exceeds the copied threshold).
-                // That content is NOT pre-broken, so the destructive
-                // full-copy fallback has no justification; restore the row
-                // byte-for-byte and leave the written keys diverged. The
-                // alternative — forcing convergence — would erase legal
-                // independent configuration, which is worse than divergence.
+              if (pre !== undefined) {
+                // NEVER overwrite a preset's row wholesale to "repair" it:
+                // whether the row was valid before the copy or already invalid
+                // on its own, restoring byte-for-byte keeps its independent
+                // settings (its own summarization route, retention form,
+                // override rows) intact instead of erasing them with the
+                // primary preset's truth.
                 if (pre.hadConfig) row.config = pre.snapshot
                 else delete row.config
                 catchRowBags.set(row, null) // byte-restored: write-caused analysis not applicable
                 this.ctx.logger.warn(
-                  `dsh-compact-tool: catch-up convergence skipped for "${target.preset ?? target.entry.options.id}": the written values conflict with the preset's independent configuration (${error instanceof Error ? error.message : String(error)}); the preset stays diverged on the written keys until the next write`,
+                  pre.valid
+                    ? `dsh-compact-tool: catch-up convergence skipped for "${target.preset ?? target.entry.options.id}": the written values conflict with the preset's independent configuration (${error instanceof Error ? error.message : String(error)}); the preset stays diverged on the written keys until the next write`
+                    : `dsh-compact-tool: catch-up skipped for "${target.preset ?? target.entry.options.id}": the preset's row was already invalid before this write (${error instanceof Error ? error.message : String(error)}); leaving its independent configuration unchanged`,
                 )
                 continue
               }
-              // The row was ALREADY invalid before the copy: its surviving
-              // content is engine-broken on its own (e.g. a user hand-edited
-              // the preset file into an illegal shape). But when the row
-              // carries ANY dynamic content, the repair copy cannot fire at
-              // all. There is no statically-safe partial repair over
-              // expressions, at any depth:
-              //  - nested row expressions collide with copied truth ROWS at
-              //    evaluation time (duplicate routes; a restored retainRatio
-              //    expression combining with the copied literal threshold
-              //    into a cross-scope violation);
-              //  - top-level SCALAR expressions interact with copied content
-              //    the same way — a thresholdRatio: !!js evaluating to 0.5
-              //    next to a copied row whose retainRatio is 0.6 violates the
-              //    cross-scope invariant the engine enforces AFTER evaluation;
-              //    our static validator skips comparisons involving markers
-              //    precisely because it cannot see them, so it cannot certify
-              //    the combination either;
-              //  - even a whole-array modelPolicies marker does not isolate
-              //    the row: evaluated rows still INHERIT the copied global
-              //    scalar fields, so an evaluated retainRatio 0.8 combines
-              //    with the copied thresholdRatio 0.5 into the same runtime
-              //    violation;
-              //  - and restoring a top-level marker over the copied truth can
-              //    silently undo the write itself: a wholesale modelPolicies
-              //    write lands in the copy, then the fallback's marker
-              //    restoration re-installs the OLD expression and the user's
-              //    explicit array is gone while the request reported success.
-              // A marker-bearing row is dynamic configuration managed outside
-              // the write domain: restore it byte-for-byte and leave it
-              // diverged, exactly like the valid-before/broken-after path.
-              // Skipping is not a regression — the row was already
-              // engine-broken before the write, and honest divergence with a
-              // warning beats every alternative (destroying the user's
-              // dynamic config, or committing a combination the engine will
-              // reject at runtime). Only wholly STATIC rows get the repair
-              // copy below.
-              const hasDynamicContent = (value: unknown, depth = 0): boolean => {
-                if (depth > 6 || value === null || typeof value !== 'object') return false
-                if ('__jsExpr' in (value as Record<string, unknown>)) return true
-                for (const entry of Object.values(value as Record<string, unknown>)) {
-                  if (hasDynamicContent(entry, depth + 1)) return true
-                }
-                return false
-              }
-              if (pre !== undefined && pre.hadConfig && hasDynamicContent(pre.snapshot)) {
-                row.config = pre.snapshot
-                catchRowBags.set(row, null) // byte-restored: write-caused analysis not applicable
-                this.ctx.logger.warn(
-                  `dsh-compact-tool: catch-up convergence skipped for "${target.preset ?? target.entry.options.id}": the row is engine-invalid and carries dynamic (js expression) content, which the fallback repair cannot validate; the preset stays diverged until the dynamic content is fixed or the next write (${error instanceof Error ? error.message : String(error)})`,
-                )
-                continue
-              }
-              this.ctx.logger.warn(
-                `dsh-compact-tool: preset "${target.preset ?? target.entry.options.id}" content outside the write scope is invalid (${error instanceof Error ? error.message : String(error)}); converging the full row to the read target's truth`,
-              )
-              const cloned = structuredClone(truth) as CompactConfig
-              // No marker restoration here: dynamic rows never reach this
-              // point (they skip the fallback above), and a static row has
-              // no markers by definition.
-              if (isEmptyConfig(cloned)) delete row.config
-              else row.config = cloned
-              const repairBag = new Map<string, number>()
-              validateCompactConfig((row.config ?? {}) as CompactConfig, repairBag)
-              mergeCatchBag(row, repairBag)
+              // No preStates entry (row list itself changed): never invent a
+              // replacement from truth — leave the row out of the copy.
+              catchRowBags.set(row, null)
+              delete row.config
             }
             // Certifiability gate for the convergence itself: validation
             // passed on every surviving row, but the copied keys participate
@@ -892,14 +971,6 @@ export class CompactToolController extends TypertRemoteService {
       return structuredClone(merged) as CompactConfig
     }
     return structuredClone((target.entry.options.config ?? {}) as CompactConfig)
-  }
-
-  private sanitizePolicyPatch(patch: Record<string, unknown>): Record<string, unknown> {
-    const clean: Record<string, unknown> = {}
-    for (const key of POLICY_KEYS) {
-      if (Object.hasOwn(patch, key)) clean[key] = patch[key]
-    }
-    return clean
   }
 
   /** Read the raw compaction-basic config plus UI defaults. */
@@ -1023,20 +1094,25 @@ export class CompactToolController extends TypertRemoteService {
     if (typeof patch !== 'object' || patch === null) {
       throw new RemoteError('compact-tool/invalid', 'patchGlobal expects an object patch', {})
     }
-    const scope: Record<string, boolean> = {}
-    for (const key of GLOBAL_KEYS) {
-      if (Object.hasOwn(patch, key)) scope[key] = true
+    const clean = sanitizeCheckedPatch(patch as Record<string, unknown>, GLOBAL_KEYS, 'global')
+    const scope: Record<string, unknown> = {}
+    for (const key of Object.keys(clean)) scope[key] = true
+    if (Object.hasOwn(clean, 'summaryToolResultLimits')) {
+      scope.summaryToolResultLimits = limitsConvergenceValue(clean.summaryToolResultLimits)
     }
     // An explicit modelPolicies patch replaces the whole array in both the
     // normal edit and catch-up. The UI uses row-scoped setModelPolicy instead.
-    if (Object.hasOwn(patch, 'modelPolicies')) scope.modelPolicies = true
-    await this.editCompactions((draft) => {
-      for (const key of GLOBAL_KEYS) {
-        if (!Object.hasOwn(patch, key)) continue
-        const value = (patch as Record<string, unknown>)[key]
-        if (value === null) delete draft[key]
-        else (draft as Record<string, unknown>)[key] = value
+    if (Object.hasOwn(clean, 'modelPolicies')) scope.modelPolicies = true
+    await this.editCompactions((draft, isPrimary, label) => {
+      const patchToApply = { ...clean }
+      if (isLimitsLeafPatch(patchToApply.summaryToolResultLimits) && isJsExpr(draft.summaryToolResultLimits)) {
+        if (isPrimary) {
+          throw new RemoteError('compact-tool/invalid', 'compact-tool rejected the write: global.summaryToolResultLimits is a !!js expression; replace it as a whole value or clear it (null) before setting individual sub-keys', {})
+        }
+        delete patchToApply.summaryToolResultLimits
+        this.ctx.logger.warn(`dsh-compact-tool: skipped summaryToolResultLimits leaf edit on preset "${label}": the preset manages it as a !!js expression; expression preserved`)
       }
+      applyPolicyPatch(draft as Record<string, unknown>, patchToApply)
     }, scope)
     return this.currentConfig()
   }
@@ -1053,9 +1129,13 @@ export class CompactToolController extends TypertRemoteService {
     if (typeof fields !== 'object' || fields === null) {
       throw new RemoteError('compact-tool/invalid', 'setModelPolicy expects an object of policy fields', {})
     }
-    const entries = Object.entries(this.sanitizePolicyPatch(fields))
-    const deletionsOnly = entries.length > 0 && entries.every(([, value]) => value === null)
-    await this.editCompactions((draft) => {
+    const clean = sanitizeCheckedPatch(fields as Record<string, unknown>, POLICY_KEYS, `${provider}/${model}`)
+    const entries = Object.entries(clean)
+    const deletionsOnly = isPureDeletionPatch(clean)
+    const limitKeys = Object.hasOwn(clean, 'summaryToolResultLimits')
+      ? limitsConvergenceValue(clean.summaryToolResultLimits)
+      : undefined
+    await this.editCompactions((draft, isPrimary, label) => {
       // An expression-valued `modelPolicies` (`!!js`) cannot be merged
       // row-wise: the engine evaluates it at load time, but this host never
       // sees the result, and overwriting the expression wholesale would
@@ -1075,10 +1155,15 @@ export class CompactToolController extends TypertRemoteService {
       const base: Record<string, unknown> = index < 0
         ? { provider, model }
         : { ...(policies[index] as unknown as Record<string, unknown>) }
-      for (const [key, value] of entries) {
-        if (value === null) delete base[key]
-        else base[key] = value
+      const patchToApply = { ...clean }
+      if (isLimitsLeafPatch(patchToApply.summaryToolResultLimits) && isJsExpr(base.summaryToolResultLimits)) {
+        if (isPrimary) {
+          throw new RemoteError('compact-tool/invalid', `compact-tool rejected the write: ${provider}/${model}.summaryToolResultLimits is a !!js expression; replace it as a whole value or clear it (null) before setting individual sub-keys`, {})
+        }
+        delete patchToApply.summaryToolResultLimits
+        this.ctx.logger.warn(`dsh-compact-tool: skipped summaryToolResultLimits leaf edit on ${provider}/${model} in preset "${label}": the row manages it as a !!js expression; expression preserved`)
       }
+      applyPolicyPatch(base, patchToApply)
       // A row left with only {provider, model} is indistinguishable from "no
       // override", but `policy !== null` keeps the "custom policy" checkbox
       // checked forever after the last field is reset to inherit (⟲). Drop it
@@ -1092,7 +1177,7 @@ export class CompactToolController extends TypertRemoteService {
       }
       if (policies.length === 0) delete draft.modelPolicies
       else draft.modelPolicies = policies
-    }, { modelPolicies: [{ provider, model, fields: Object.keys(fields), deletionsOnly }] })
+    }, { modelPolicies: [{ provider, model, fields: entries.map(([key]) => key), deletionsOnly, ...(limitKeys === undefined ? {} : { limitKeys }) }] })
     return this.currentConfig()
   }
 
@@ -1117,19 +1202,6 @@ export class CompactToolController extends TypertRemoteService {
     }, { modelPolicies: [{ provider, model }] })
     return this.currentConfig()
   }
-}
-
-
-/**
- * Row view of `modelPolicies` for READ paths. The field can be a `!!js`
- * expression (`__jsExpr` marker object) instead of a literal array — the
- * engine evaluates it at load time, but nothing here can. Reads degrade to
- * an empty row list instead of crashing on `.find`/`.map`; writes that must
- * merge rows reject expression arrays explicitly (see setModelPolicy).
- */
-function policyRowsOf(config: CompactConfig): ModelPolicyConfig[] {
-  const rows = (config as Record<string, unknown>).modelPolicies
-  return Array.isArray(rows) ? rows : []
 }
 
 /** Keep only the policy-shaped fields of a raw config row. */
@@ -1175,7 +1247,7 @@ function writtenPositionsFromConvergence(convergence: Readonly<Record<string, un
     if (key === 'modelPolicies') {
       if (value === true) written.add('g.modelPolicies')
       if (!Array.isArray(value)) continue
-      for (const route of value as Array<{ provider?: unknown, model?: unknown, fields?: unknown }>) {
+      for (const route of value as Array<{ provider?: unknown, model?: unknown, fields?: unknown, limitKeys?: unknown }>) {
         if (typeof route?.provider !== 'string' || typeof route?.model !== 'string') continue
         if (route.fields === undefined) continue
         // Upserts and field edits establish the route's literal identity:
@@ -1187,8 +1259,19 @@ function writtenPositionsFromConvergence(convergence: Readonly<Record<string, un
         const prefix = `row:${route.provider}\u0000${route.model}:`
         written.add(`${prefix}provider`)
         written.add(`${prefix}model`)
-        for (const field of route.fields as string[]) written.add(`${prefix}${field}`)
+        for (const field of route.fields as string[]) {
+          if (field === 'summaryToolResultLimits' && route.limitKeys !== undefined) continue
+          written.add(`${prefix}${field}`)
+        }
+        if (route.limitKeys === true) written.add(`${prefix}summaryToolResultLimits`)
+        else if (Array.isArray(route.limitKeys)) {
+          for (const sub of route.limitKeys as string[]) written.add(`${prefix}summaryToolResultLimits.${sub}`)
+        }
       }
+      continue
+    }
+    if (key === 'summaryToolResultLimits' && Array.isArray(value)) {
+      for (const sub of value as string[]) written.add(`g.summaryToolResultLimits.${sub}`)
       continue
     }
     written.add(`g.${key}`)
@@ -1197,311 +1280,17 @@ function writtenPositionsFromConvergence(convergence: Readonly<Record<string, un
 }
 
 function writesDeferredPosition(written: ReadonlySet<string>, position: string): boolean {
-  // Replacing an already deferred value might not change the pre/post counts.
-  return written.has(position) || (written.has('g.modelPolicies') && /^r(?:ow:|[:.])/.test(position))
+  return positionsIntersect(written, position)
 }
 
 function validateCompactConfig(config: CompactConfig, deferred?: Map<string, number>): void {
-  const fail = (message: string): never => {
-    throw new RemoteError('compact-tool/invalid', `compact-tool rejected the write: ${message}`, {})
-  }
-  // Certifiability bookkeeping: positions are `g.<key>` for top-level keys
-  // and `row:<provider>NUL<model>:<key>` for literal-addressable row keys
-  // (NUL is the same separator duplicate detection uses). Rows whose
-  // identity is itself an unevaluated expression cannot be addressed —
-  // their positions fall back to the row-generic `r:<key>` form, which
-  // intersects every row write conservatively.
-  // The bag is a MULTISET (position -> count): two rows can defer the same
-  // shared position, and certifiability compares pre/post multiplicities —
-  // a write that adds a second expression-identity row must register even
-  // though the position string already existed.
-  const defer = (...positions: string[]): void => {
-    if (deferred === undefined) return
-    for (const position of positions) deferred.set(position, (deferred.get(position) ?? 0) + 1)
-  }
-
-  /** `!!js` unevaluated expression marker: type unknown until evaluation. */
-  const isJsExpr = (value: unknown): boolean =>
-    typeof value === 'object' && value !== null && !Array.isArray(value)
-    && typeof (value as Record<string, unknown>).__jsExpr === 'string'
-
-  // ── unknown keys (top-level row) ─────────────────────────────────────────
-  const TOP_KEYS = new Set([
-    'thresholdRatio', 'headroomTokens', 'retainRatio', 'retainTokens',
-    'summarizationProvider', 'summarizationModel', 'maxTokens',
-    'compactionRetries', 'maxOverflowRetries', 'modelPolicies', 'auto',
-  ])
-  for (const key of Object.keys(config)) {
-    if (!TOP_KEYS.has(key)) fail(`unknown key "${key}"`)
-  }
-
-  // ── shared field validation (one scope) ─────────────────────────────────
-  const validatePolicyFields = (scope: Record<string, unknown>, name: string, posPrefix = 'g.'): void => {
-    const ratio = (key: string): void => {
-      const value = scope[key]
-      if (value === undefined) return
-      if (isJsExpr(value)) {
-        // An unevaluated expression at a typed position: the type/range
-        // assertion cannot run, so the position defers itself. Writing the
-        // marker lands the write inside its own deferred step — the written
-        // value is exactly what cannot be certified (observed:
-        // compactionRetries: !!js '-1' passed every static check and the
-        // engine rejected it after evaluation).
-        defer(`${posPrefix}${key}`)
-        return
-      }
-      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > 1) {
-        fail(`${name}.${key} (${String(value)}) must be a number in (0, 1]`)
-      }
+  try {
+    validatePolicyConfig(config, deferred)
+  } catch (error) {
+    if (error instanceof PolicyValidationError) {
+      throw new RemoteError('compact-tool/invalid', error.message, {})
     }
-    const nonNegInt = (key: string): void => {
-      const value = scope[key]
-      if (value === undefined) return
-      if (isJsExpr(value)) {
-        defer(`${posPrefix}${key}`)
-        return
-      }
-      if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
-        fail(`${name}.${key} (${String(value)}) must be a non-negative integer`)
-      }
-    }
-    const posInt = (key: string): void => {
-      const value = scope[key]
-      if (value === undefined) return
-      if (isJsExpr(value)) {
-        defer(`${posPrefix}${key}`)
-        return
-      }
-      if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
-        fail(`${name}.${key} (${String(value)}) must be a positive integer`)
-      }
-    }
-    ratio('thresholdRatio')
-    nonNegInt('headroomTokens')
-    ratio('retainRatio')
-    nonNegInt('retainTokens')
-    if (scope.retainRatio !== undefined && scope.retainTokens !== undefined) {
-      fail(`${name}: retainRatio and retainTokens are mutually exclusive`)
-    }
-    posInt('maxTokens')
-    nonNegInt('compactionRetries')
-    nonNegInt('maxOverflowRetries')
-    // summarization pair — mirrors validateSummarizationPair: both absent is
-    // fine, exactly one present is illegal, two plain strings must be equally
-    // empty/non-empty. An unevaluated `!!js` side defers the pair check to the
-    // engine (its value is unknown here).
-    const provider = scope.summarizationProvider
-    const model = scope.summarizationModel
-    if (provider !== undefined && typeof provider !== 'string' && !isJsExpr(provider)) {
-      fail(`${name}.summarizationProvider must be a string`)
-    }
-    if (model !== undefined && typeof model !== 'string' && !isJsExpr(model)) {
-      fail(`${name}.summarizationModel must be a string`)
-    }
-    if (provider === undefined && model === undefined) {
-      // both absent — nothing to check
-    } else if (provider === undefined || model === undefined) {
-      fail(`${name}: summarizationProvider and summarizationModel must be set together as an empty or non-empty pair`)
-    } else if (typeof provider === 'string' && typeof model === 'string'
-      && (provider.length === 0) !== (model.length === 0)) {
-      fail(`${name}: summarizationProvider and summarizationModel must be set together as an empty or non-empty pair`)
-    } else if (isJsExpr(provider) || isJsExpr(model)) {
-      // An unevaluated side defers the pair check entirely: whether the
-      // evaluated pair is consistent is unknowable here. Both positions
-      // participate — a literal write to either lands in this comparison.
-      defer(`${posPrefix}summarizationProvider`, `${posPrefix}summarizationModel`)
-    }
-  }
-
-  validatePolicyFields(config as Record<string, unknown>, 'global')
-
-  // auto boolean
-  if (config.auto !== undefined && isJsExpr(config.auto)) {
-    defer('g.auto')
-  } else if (config.auto !== undefined && typeof config.auto !== 'boolean') {
-    fail('auto must be a boolean')
-  }
-
-  // ── maxTokens backfill chain (global): the engine resolves
-  //    maxTokens ?? headroomTokens ?? 65536, so headroomTokens:0 silently
-  //    backfills maxTokens:0 → engine assertPositiveInteger fails. ──────────
-  const globalHeadroom = config.headroomTokens
-  // A concrete maxTokens stops the chain. An expression can evaluate to
-  // undefined; in that case zero is the only legal headroom value that
-  // becomes invalid when used as maxTokens. Positive headroom stays writable.
-  const globalMaxMayBeAbsent = config.maxTokens === undefined || isJsExpr(config.maxTokens)
-  if (isJsExpr(config.maxTokens) && globalHeadroom === 0) defer('g.headroomTokens')
-  const globalChainPositions: string[] = []
-  let globalMax: unknown = undefined
-  let globalMaxFromMarker = false
-  for (const [position, value] of [['g.maxTokens', config.maxTokens], ['g.headroomTokens', globalHeadroom]] as Array<[string, unknown]>) {
-    if (value === undefined) {
-      globalChainPositions.push(position) // consulted-and-absent: writing it re-routes this chain
-      continue
-    }
-    globalChainPositions.push(position)
-    globalMax = value
-    globalMaxFromMarker = isJsExpr(value)
-    break
-  }
-  if (globalMaxFromMarker) {
-    // The resolved value is an unevaluated expression: the positive-integer
-    // assertion cannot run. Every position consulted up to the marker
-    // participates — a write to any of them re-routes or feeds this step.
-    defer(...globalChainPositions)
-  } else if (globalMax !== undefined) {
-    if (typeof globalMax !== 'number' || !Number.isInteger(globalMax) || globalMax <= 0) {
-      fail(`maxTokens (explicit or backfilled from headroomTokens) resolves to ${String(globalMax)}, which is not a positive integer — headroomTokens: 0 is a trap because the engine uses it as the maxTokens fallback`)
-    }
-  }
-
-  // ── cross-field: effective retainRatio < effective thresholdRatio ────────
-  // Numeric COMPARISONS can only run on concrete numbers: an unevaluated
-  // `!!js` expression has an unknown value, so any comparison involving it
-  // defers to the engine (it sees the evaluated result). Treating a marker
-  // as absent and substituting the global default produced false rejections.
-  const concrete = (value: unknown): number | undefined =>
-    typeof value === 'number' ? value : undefined
-  const globalThreshold = concrete(config.thresholdRatio) ?? (isJsExpr(config.thresholdRatio) ? undefined : DEFAULTS.thresholdRatio)
-  const validateRatioRetention = (
-    thresholdRatio: number | undefined,
-    retainRatio: number | undefined,
-    name: string,
-  ): void => {
-    if (thresholdRatio !== undefined && retainRatio !== undefined && retainRatio >= thresholdRatio) {
-      fail(`${name}: retainRatio (${retainRatio}) must be less than the resolved thresholdRatio (${thresholdRatio})`)
-    }
-  }
-  const globalRetention = resolveRetention(config)
-  const globalRetentionRatio = concrete(globalRetention.retainRatio)
-  if (globalRetention.retainRatio !== undefined && (globalThreshold === undefined || globalRetentionRatio === undefined)) {
-    // Ratio-mode retention whose comparison cannot run: a marker sits at the
-    // threshold position, the retention position, or both. The FIXED mode is
-    // structurally exempt from the load-time ratio check even when its value
-    // is a marker (the engine branches on the key's presence, not its
-    // evaluated content), so only ratio-mode resolution defers here.
-    defer('g.thresholdRatio', 'g.retainRatio')
-  }
-  validateRatioRetention(globalThreshold, globalRetentionRatio, 'global')
-
-  // ── modelPolicies ────────────────────────────────────────────────────────
-  const policies = config.modelPolicies
-  if (policies !== undefined && isJsExpr(policies)) {
-    // The row array is an unevaluated expression: its rows are INVISIBLE.
-    // Rows that materialise at evaluation time participate in validation
-    // steps whose fallback positions live at global scope — the row ratio
-    // comparison falls back to the global threshold/retention positions, and
-    // the row maxTokens chain falls back to the global maxTokens/headroom
-    // pair. Writing any of those globals cannot be certified against rows we
-    // cannot see (observed: lowering thresholdRatio 0.8 → 0.5 beside a
-    // modelPolicies expression evaluating to rows with retainRatio 0.6 —
-    // every static check passed and the engine rejected the evaluated
-    // combination). The conservative direction refuses the write; the escape
-    // is a wholesale array write (which erases the marker) or editing the
-    // expression itself. Row-scoped writes are already refused outright on
-    // marker arrays (expression-policies), so no row-generic positions
-    // belong here — duplicate detection between invisible rows is
-    // unreachable through any write this gate covers.
-    defer('g.modelPolicies', 'g.thresholdRatio', 'g.retainRatio', 'g.retainTokens', 'g.maxTokens', 'g.headroomTokens')
-  } else if (policies !== undefined) {
-    if (!Array.isArray(policies)) fail('modelPolicies must be an array')
-    const seen = new Set<string>()
-    const ROW_KEYS = new Set([
-      'provider', 'model', 'thresholdRatio', 'headroomTokens', 'retainRatio', 'retainTokens',
-      'summarizationProvider', 'summarizationModel', 'maxTokens', 'compactionRetries', 'maxOverflowRetries',
-    ])
-    for (const [index, source] of (policies as unknown[]).entries()) {
-      const name = `modelPolicies[${index}]`
-      if (typeof source !== 'object' || source === null || Array.isArray(source)) {
-        fail(`${name} must be an object`)
-      }
-      const row = source as Record<string, unknown>
-      for (const key of Object.keys(row)) {
-        if (!ROW_KEYS.has(key)) fail(`${name}: unknown key "${key}"`)
-      }
-      // provider/model carry the same js-expr exemption as every other typed
-      // field: the engine evaluates them before validating.
-      const providerIsExpr = isJsExpr(row.provider)
-      const modelIsExpr = isJsExpr(row.model)
-      if (!providerIsExpr && (typeof row.provider !== 'string' || row.provider === '')) {
-        fail(`${name}.provider must be a non-empty string`)
-      }
-      if (!modelIsExpr && (typeof row.model !== 'string' || row.model === '')) {
-        fail(`${name}.model must be a non-empty string`)
-      }
-      // Duplicate detection mirrors the engine exactly — separator NUL byte:
-      // plain string concatenation collides for pairs like (ab,c)/(a,bc).
-      // With either side unevaluated the identity is unknowable; skip rather
-      // than guess (the engine re-checks after evaluation).
-      if (!providerIsExpr && !modelIsExpr
-        && typeof row.provider === 'string' && typeof row.model === 'string') {
-        const key = `${row.provider}\u0000${row.model}`
-        if (seen.has(key)) fail(`duplicate model policy for ${row.provider}/${row.model}`)
-        seen.add(key)
-      } else {
-        // An unevaluated identity pairs against EVERY row in duplicate
-        // detection: the row-generic positions intersect any write that
-        // establishes a literal identity, conservatively.
-        defer('r.provider', 'r.model')
-      }
-      const rowPrefix = typeof row.provider === 'string' && typeof row.model === 'string'
-        ? `row:${row.provider}\u0000${row.model}:`
-        : 'r:'
-      const rowPos = (key: string): string => `${rowPrefix}${key}`
-      validatePolicyFields(row, name, rowPrefix)
-      // maxTokens backfill chain per row: the engine resolves
-      // policy.maxTokens ?? (global.maxTokens undefined ? policy.headroomTokens : undefined) ?? global.maxTokens ?? global.headroomTokens
-      // A zero row headroom can become maxTokens if both maxTokens values
-      // are absent after evaluation, even when a marker hides that branch.
-      if (row.headroomTokens === 0 && globalMaxMayBeAbsent
-        && (row.maxTokens === undefined || isJsExpr(row.maxTokens))) {
-        defer(rowPos('headroomTokens'))
-      }
-      const rowChain: Array<[string, unknown]> = [[rowPos('maxTokens'), row.maxTokens]]
-      if (config.maxTokens === undefined) rowChain.push([rowPos('headroomTokens'), row.headroomTokens])
-      rowChain.push(['g.maxTokens', config.maxTokens], ['g.headroomTokens', globalHeadroom])
-      let rowMax: unknown = undefined
-      let rowMaxFromMarker = false
-      const rowConsulted: string[] = []
-      for (const [position, value] of rowChain) {
-        rowConsulted.push(position)
-        if (value === undefined) continue
-        rowMax = value
-        rowMaxFromMarker = isJsExpr(value)
-        break
-      }
-      if (rowMaxFromMarker) {
-        defer(...rowConsulted)
-      } else if (rowMax !== undefined) {
-        if (typeof rowMax !== 'number' || !Number.isInteger(rowMax) || rowMax <= 0) {
-          fail(`${name}.maxTokens (explicit or from headroomTokens) resolves to ${String(rowMax)}, which is not a positive integer`)
-        }
-      }
-
-      // Cross-scope ratio retention: the row's effective threshold is its own
-      // concrete value, the GLOBAL concrete value when unset, or UNKNOWN when
-      // either side is an unevaluated expression — never substitute the global
-      // default for an expression, that is a different number the user wrote.
-      const rowThreshold = isJsExpr(row.thresholdRatio)
-        ? undefined
-        : (concrete(row.thresholdRatio) ?? globalThreshold)
-      const rowRetentionResolved = resolveRetention(config, source as CompactConfig)
-      const rowRetention = concrete(rowRetentionResolved.retainRatio)
-      if (rowRetentionResolved.retainRatio !== undefined && (rowThreshold === undefined || rowRetention === undefined)) {
-        // Ratio-mode retention with an unresolvable comparison. The
-        // threshold position is the row's own when defined (even as a
-        // marker — presence wins the resolution), otherwise the global one;
-        // the retention position follows the same resolution chain. A write
-        // to either source position participates in exactly this comparison.
-        const thresholdSource = row.thresholdRatio !== undefined ? rowPos('thresholdRatio') : 'g.thresholdRatio'
-        const retentionSource = row.retainRatio !== undefined ? rowPos('retainRatio')
-          : row.retainTokens !== undefined ? rowPos('retainTokens')
-            : config.retainTokens !== undefined ? 'g.retainTokens'
-              : 'g.retainRatio'
-        defer(thresholdSource, retentionSource)
-      }
-      validateRatioRetention(rowThreshold, rowRetention, `${name} (${String(row.provider)}/${String(row.model)})`)
-    }
+    throw error
   }
 }
 
@@ -1516,6 +1305,28 @@ function assertWireString(field: string, value: unknown): asserts value is strin
 function isEmptyConfig(value: unknown): boolean {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
   return Object.keys(value as Record<string, unknown>).length === 0
+}
+
+/** Field deletions mirroring setModelPolicy, with leaf-scoped summaryToolResultLimits. */
+function deleteConvergedFields(
+  targetRow: Record<string, unknown>,
+  fields: string[],
+  limitKeys: true | string[] | undefined,
+): void {
+  for (const field of fields) {
+    if (field === 'summaryToolResultLimits' && limitKeys !== undefined && limitKeys !== true) {
+      const raw = targetRow.summaryToolResultLimits
+      if (isJsExpr(raw)) continue
+      const next: Record<string, unknown> = raw !== null && typeof raw === 'object' && !Array.isArray(raw)
+        ? { ...(raw as Record<string, unknown>) }
+        : {}
+      for (const sub of limitKeys) delete next[sub]
+      if (Object.keys(next).length === 0) delete targetRow.summaryToolResultLimits
+      else targetRow.summaryToolResultLimits = next
+    } else {
+      delete targetRow[field]
+    }
+  }
 }
 
 export default CompactToolController
